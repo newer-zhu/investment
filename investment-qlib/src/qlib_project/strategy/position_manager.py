@@ -172,10 +172,14 @@ def build_daily_guidance(asof_date, market_ok=None, buy_result=None, rules=None)
                 price = float(feats.loc[code, "price"])
             entry = float(h["entry_price"])
             pnl = (price / entry - 1) if price else None
-            # 持有天数: 按交易日计数 (回测口径: 买入次日为第1天)
-            idx_entry = int(np.searchsorted(cal, pd.Timestamp(h["entry_date"])))
-            idx_asof = int(np.searchsorted(cal, asof_ts))
-            held_days = max(idx_asof - idx_entry, 0)
+            # 持有天数: 严格对齐回测 holding_days 口径(买入日不计入, 次交易日为第 1 天)。
+            # 回测在 step T 用 asof=T-1 的数据决策, 且买入成交在 step D 收盘、到 step D+1 才记账 +1
+            # → 故同一 asof 下回测 days = index(X)-index(D)+1。本指导在下一交易日 M=X+1 执行, 届时
+            # M 当天的持有天数 = index(M)-index(D)(买入日=0), 第 5 个交易日 close(D+5) 到期卖出。
+            # 用 side='right'-1 取 "<= 该日的最近交易日", 日期越界/数据滞后时不会多算一天。
+            idx_entry = int(np.searchsorted(cal, pd.Timestamp(h["entry_date"]), side='right')) - 1
+            idx_asof = int(np.searchsorted(cal, asof_ts, side='right')) - 1
+            held_days = max(idx_asof - idx_entry + 1, 0)
 
             action, reason, trigger = _decide_hold_action(
                 h, price, pnl, held_days, market_ok, feats, rules)
