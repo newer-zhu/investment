@@ -662,7 +662,7 @@ if __name__ == "__main__":
     parser.add_argument("--mode", type=str, choices=["roll", "predict"], default="predict")
     parser.add_argument("--date", type=str, default=pd.Timestamp.now().strftime('%Y-%m-%d'))
     parser.add_argument("--test_start", type=str, default="2026-02-01")
-    parser.add_argument("--test_end", type=str, default="2026-07-20")
+    parser.add_argument("--test_end", type=str, default="2026-09-20")
     parser.add_argument("--hold_days", type=int, default=5)
     parser.add_argument("--topk", type=int, default=6)
     parser.add_argument("--market-filter", type=int, default=1, help="大盘MA20风控(1开0关, 与回测一致)")

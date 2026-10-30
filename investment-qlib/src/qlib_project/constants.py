@@ -42,7 +42,7 @@ TREND_BACKTEST_SUMMARY = PROJECT_ROOT / "logs" / "trend_backtest_summary.json"
 
 # ================== 趋势交易规则 (回测与仓位管理共用, 修改需保持一致) ==================
 TREND_RULES = {
-    "topk": 2,
+    "topk": 3,
     "max_positions": 3,
     "hold_days": 5,
     "stop_loss": -0.08,
@@ -52,7 +52,7 @@ TREND_RULES = {
     "trend_exit_buffer": 0.01,
     "trend_break_min_hold": 2,
     # MA20 风控已关闭(仅提醒, 不暂停买入/清仓)
-    "use_market_filter": False,
+    "use_market_filter": True,
     "market_exit": False,
     "signal_max_age": 10,
     "min_price": 1.0,

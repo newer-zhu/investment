@@ -378,7 +378,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--pred", type=str, default=None, help="信号文件, 默认 TREND_SIGNAL_FILE")
     parser.add_argument("--start", type=str, default="2026-02-10")
-    parser.add_argument("--end", type=str, default="2026-08-10")
+    parser.add_argument("--end", type=str, default="2026-09-25")
     parser.add_argument("--topk", type=int, default=TREND_RULES["topk"], help="每次买入的股票数(信号日)")
     parser.add_argument("--max-positions", type=int, default=TREND_RULES["max_positions"], help="持有股票数上限")
     parser.add_argument("--hold-days", type=int, default=TREND_RULES["hold_days"])
