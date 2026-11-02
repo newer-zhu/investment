@@ -1,10 +1,15 @@
+import sys
 import tushare as ts
 import pandas as pd
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PROJECT_ROOT))          # 便于 `from utils.*` 导入
+
+from utils.secrets import require_secret
+
 SOURCE_PATH = PROJECT_ROOT / "data"
-token = "2f80f707c09dc4ce6c59eb215739349f7a203485b19b4401a683bb6549ec"
+token = require_secret("TUSHARE_TOKEN")
 
 pro = ts.pro_api(token)
 

@@ -1,14 +1,23 @@
+from __future__ import annotations   # Python 3.9 也支持 `str | None` 注解
+
 import akshare as ak
 import pandas as pd
 import os
 import datetime
 from utils.logger import logger
 from utils.util import get_prev_trade_date, find_first_missing_trade_date
+from utils.secrets import get_secret
 import tushare as ts
 import pandas as pd
 from pathlib import Path
-from constants import SOURCE_PATH
-token = "2f80f707c09dc4ce6c59eb215739349f7a203485b19b4401a683bb6549ec"
+from constants import SOURCE_PATH, TUSHARE_TOKEN
+
+token = TUSHARE_TOKEN or get_secret("TUSHARE_TOKEN")
+
+if not token:
+    raise RuntimeError(
+        "缺少 TUSHARE_TOKEN: 配置环境变量, 或写入 investment-qlib/.env / config.ini[secrets]"
+    )
 
 pro = ts.pro_api(token)
 

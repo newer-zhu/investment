@@ -1,0 +1,26 @@
+[email]
+# 收件人邮箱(多个用逗号分隔)
+to_email = your_account@qq.com
+to_emails = your_account@qq.com
+# 发件人邮箱（例如 QQ 邮箱）
+from_email = your_account@qq.com
+
+# SMTP 配置（QQ 邮箱示例）
+smtp_server = smtp.qq.com
+smtp_port = 465
+
+
+[strategy]
+# 选股可用总资金（元）
+max_funds = 40000
+
+
+# =====================================================================
+# 凭据区: 把本文件复制为 config.ini 后填入真实值（config.ini 已被忽略）
+# 也可以用环境变量 SMTP_PASSWORD / TUSHARE_TOKEN 覆盖。
+# =====================================================================
+[secrets]
+# 发件邮箱的授权码/应用密码（不是邮箱登录密码）
+SMTP_PASSWORD = change_me
+# TuShare Pro Token（https://tushare.pro/user/token）
+TUSHARE_TOKEN = change_me

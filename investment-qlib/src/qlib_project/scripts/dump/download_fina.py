@@ -1,3 +1,5 @@
+from __future__ import annotations   # Python 3.9 兼容 `pd.DataFrame | None`
+
 import sys
 import os
 
@@ -11,6 +13,7 @@ from tqdm import tqdm
 import tushare as ts
 
 from utils.util import tushare_to_qlib
+from utils.secrets import require_secret
 
 # ======================
 # 1. 项目路径
@@ -25,7 +28,7 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 # ======================
 # 2. TuShare 初始化
 # ======================
-token = "2f80f707c09dc4ce6c59eb215739349f7a203485b19b4401a683bb6549ec"
+token = require_secret("TUSHARE_TOKEN")
 
 pro = ts.pro_api(token)
 

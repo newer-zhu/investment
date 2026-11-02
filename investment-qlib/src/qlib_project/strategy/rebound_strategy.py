@@ -27,6 +27,7 @@ from qlib_project.constants import (
     REBOUND_SIGNAL_FILE, REBOUND_PREDICTIONS_DIR,
 )
 from qlib_project.utils.util import load_stock_pool, send_email, load_config_from_ini
+from qlib_project.utils.secrets import get_secret
 from qlib_project.utils.email_report_utils import generate_rebound_report_html
 from qlib_project.utils.backend_score_sender import build_backend_records_from_result, save_scores_to_backend
 
@@ -404,7 +405,7 @@ def predict_daily(pool_date: str, stock_pool: list, data_path: str, hold_days: i
             _email_cfg = load_config_from_ini("email", str(CONFIG_PATH))
             TO_EMAILS = [e.strip() for e in _email_cfg.get("to_emails", "").split(",") if e.strip()] or [_email_cfg.get("to_email", "")]
             FROM_EMAIL = _email_cfg.get("from_email", "")
-            FROM_PASSWORD = _email_cfg.get("from_password", "")
+            FROM_PASSWORD = get_secret("SMTP_PASSWORD") or _email_cfg.get("from_password", "")
             SMTP_SERVER = _email_cfg.get("smtp_server", "smtp.qq.com")
             SMTP_PORT = int(_email_cfg.get("smtp_port", "587"))
             

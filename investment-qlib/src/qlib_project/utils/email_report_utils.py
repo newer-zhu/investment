@@ -4,6 +4,7 @@ Email and report utilities for quantitative trading strategies
 import pandas as pd
 from pathlib import Path
 from qlib_project.utils.util import send_email, load_config_from_ini
+from qlib_project.utils.secrets import get_secret
 from qlib_project.constants import CONFIG_PATH
 
 
@@ -575,7 +576,7 @@ def send_rebound_strategy_report(pool_date: str, result: pd.DataFrame, total_can
         _email_cfg = load_config_from_ini("email", str(config_path))
         TO_EMAILS = [e.strip() for e in _email_cfg.get("to_emails", "").split(",") if e.strip()] or [_email_cfg.get("to_email", "")]
         FROM_EMAIL = _email_cfg.get("from_email", "")
-        FROM_PASSWORD = _email_cfg.get("from_password", "")
+        FROM_PASSWORD = get_secret("SMTP_PASSWORD") or _email_cfg.get("from_password", "")
         SMTP_SERVER = _email_cfg.get("smtp_server", "smtp.qq.com")
         SMTP_PORT = int(_email_cfg.get("smtp_port", "587"))
 
@@ -650,7 +651,7 @@ def test_send_email_functionality(project_root: Path):
                 body=html_body,
                 to_email=to_email,
                 from_email=_email_cfg.get("from_email", ""),
-                from_password=_email_cfg.get("from_password", ""),
+                from_password=get_secret("SMTP_PASSWORD") or _email_cfg.get("from_password", ""),
                 smtp_server=_email_cfg.get("smtp_server", "smtp.qq.com"),
                 smtp_port=int(_email_cfg.get("smtp_port", "465")),
                 content_type="html"

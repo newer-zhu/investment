@@ -1,5 +1,10 @@
 from pathlib import Path
 
+try:
+    from qlib_project.utils.secrets import get_secret
+except ImportError:                                   # 兼容 sys.path 指向 qlib_project 的旧入口
+    from utils.secrets import get_secret
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]   # investment-qlib/
 REPO_ROOT = PROJECT_ROOT.parent                       # investment/ (repo root)
 
@@ -63,7 +68,9 @@ TREND_RULES = {
 TREND_POSITIONS_FILE = PROJECT_ROOT / "data" / "positions" / "trend_positions.json"
 
 # ================== API Token ==================
-TUSHARE_TOKEN = "2f80f707c09dc4ce6c59eb215739349f7a203485b19b4401a683bb6549ec"
+# 不再硬编码: 取 环境变量 TUSHARE_TOKEN / investment-qlib/.env / config.ini[secrets]
+# 缺失时为空字符串, 由调用方 require_secret("TUSHARE_TOKEN") 报错。
+TUSHARE_TOKEN = get_secret("TUSHARE_TOKEN")
 
 TECH_KEYWORDS = [
     # 1. 硬科技（半导体、先进制造与材料）

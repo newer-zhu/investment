@@ -11,12 +11,13 @@ import pandas as pd
 from tqdm import tqdm
 import tushare as ts
 from utils.util import tushare_to_qlib
+from utils.secrets import require_secret
 from constants import SOURCE_PATH
 
 # ======================
 # 1. TuShare 初始化
 # ======================
-token = "2f80f707c09dc4ce6c59eb215739349f7a203485b19b4401a683bb6549ec"
+token = require_secret("TUSHARE_TOKEN")
 
 pro = ts.pro_api(token)
 

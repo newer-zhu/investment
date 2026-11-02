@@ -19,7 +19,7 @@ CONFIG_PATH = os.getenv("EMAIL_JOB_CONFIG", "config.ini")
 _email_cfg = load_config_from_ini("email", CONFIG_PATH)
 TO_EMAIL = _email_cfg.get("to_email", os.getenv("TO_EMAIL", "1713622254@qq.com"))
 FROM_EMAIL = _email_cfg.get("from_email", os.getenv("FROM_EMAIL", "1713622254@qq.com"))
-FROM_PASSWORD = _email_cfg.get("from_password", os.getenv("FROM_PASSWORD", "xjahgydqxuqtbjac"))
+FROM_PASSWORD = _email_cfg.get("from_password", os.getenv("FROM_PASSWORD", ""))
 SMTP_SERVER = _email_cfg.get("smtp_server", os.getenv("SMTP_SERVER", "smtp.qq.com"))
 SMTP_PORT = int(_email_cfg.get("smtp_port", os.getenv("SMTP_PORT", "587")))
 
