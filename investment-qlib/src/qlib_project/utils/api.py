@@ -4,13 +4,13 @@ import akshare as ak
 import pandas as pd
 import os
 import datetime
-from utils.logger import logger
-from utils.util import get_prev_trade_date, find_first_missing_trade_date
-from utils.secrets import get_secret
+from qlib_project.utils.logger import logger
+from qlib_project.utils.util import get_prev_trade_date, find_first_missing_trade_date
+from qlib_project.utils.secrets import get_secret
 import tushare as ts
 import pandas as pd
 from pathlib import Path
-from constants import SOURCE_PATH, TUSHARE_TOKEN
+from qlib_project.constants import SOURCE_PATH, TUSHARE_TOKEN
 
 token = TUSHARE_TOKEN or get_secret("TUSHARE_TOKEN")
 

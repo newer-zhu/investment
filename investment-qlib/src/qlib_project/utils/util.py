@@ -10,7 +10,7 @@ import holidays
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.header import Header
-from utils.logger import logger
+from qlib_project.utils.logger import logger
 import time
 from functools import lru_cache
 
@@ -22,7 +22,7 @@ MIN_INTERVAL = 1.5  # 秒
 import pandas as pd
 from pathlib import Path
 from typing import Dict, Optional
-from constants import SOURCE_PATH
+from qlib_project.constants import SOURCE_PATH
 def get_latest_financial_row(
     code: str, 
     bs_dir: str= SOURCE_PATH / "cache" / "balance", 

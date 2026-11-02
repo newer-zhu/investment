@@ -1,13 +1,10 @@
-import sys
 import tushare as ts
 import pandas as pd
 from pathlib import Path
 
+from qlib_project.utils.secrets import require_secret
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PROJECT_ROOT))          # 便于 `from utils.*` 导入
-
-from utils.secrets import require_secret
-
 SOURCE_PATH = PROJECT_ROOT / "data"
 token = require_secret("TUSHARE_TOKEN")
 

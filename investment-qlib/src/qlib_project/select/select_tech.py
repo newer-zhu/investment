@@ -1,4 +1,3 @@
-import sys
 from pathlib import Path
 from datetime import datetime
 import qlib
@@ -6,22 +5,13 @@ from qlib.data import D
 import pandas as pd
 from typing import List, Dict
 from dateutil.relativedelta import relativedelta
-BASE_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = BASE_DIR.parent
-SRC_ROOT = PROJECT_ROOT.parent
-for path in (str(BASE_DIR), str(PROJECT_ROOT), str(SRC_ROOT)):
-    if path not in sys.path:
-        sys.path.insert(0, path)
-try:
-    from constants import DATA_PATH, FINANCE_PATH, TECH_KEYWORDS
-except ImportError:
-    from qlib_project.constants import DATA_PATH, FINANCE_PATH, TECH_KEYWORDS
+
+from qlib_project.constants import DATA_PATH, FINANCE_PATH, TECH_KEYWORDS
 # 导入你的行业工具
-from utils.filter_stocks import get_industry_from_cache
+from qlib_project.utils.filter_stocks import get_industry_from_cache
 from typing import Iterable, List
-from utils.logger import logger
-from utils.util import is_industry, qlib_to_tushare, get_latest_financial_row
-from utils.api import get_industry_by_code, get_name_by_code
+from qlib_project.utils.logger import logger
+from qlib_project.utils.util import is_industry, qlib_to_tushare, get_latest_financial_row
 # ================= 路径配置 =================
 
 OUTPUT_PATH = DATA_PATH / "instruments" / "my_filtered_pool.txt"
@@ -73,6 +63,8 @@ def filter_by_industry(
     - 命中 banned_industries → 剔除
     - 行业缺失 / 未识别 → 放行（宽松）
     """
+    # tushare 属可选依赖, 延迟导入
+    from qlib_project.utils.api import get_industry_by_code, get_name_by_code
 
     if not codes:
         return []
@@ -285,6 +277,9 @@ def filter_stocks_by_finance_tech_short(
           引入速动比率、扣非净利、净债务和自由现金流进行多维交叉验证。
     """
     logger.info(f"科技短线财务过滤开始 | 初始股票数: {len(codes)}")
+
+    # tushare 属可选依赖 (仅用于行业判定), 延迟导入
+    from qlib_project.utils.api import get_industry_by_code
 
     # 1. 为股票代码加上 -fi 后缀
     codes_fi = [f"{code}-fi" for code in codes]

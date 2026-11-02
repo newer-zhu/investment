@@ -2,7 +2,6 @@
 趋势跟踪策略：动量延续
 与超跌反弹相反——追涨杀跌，买已经涨的赌继续涨
 """
-import sys
 from pathlib import Path
 import pandas as pd
 import numpy as np
@@ -13,11 +12,6 @@ from qlib.contrib.model.gbdt import LGBModel
 from qlib.data import D
 
 BASE_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = BASE_DIR.parent
-SRC_ROOT = PROJECT_ROOT.parent
-for path in (str(BASE_DIR), str(PROJECT_ROOT), str(SRC_ROOT)):
-    if path not in sys.path:
-        sys.path.insert(0, path)
 
 from qlib_project.constants import (
     DATA_PATH, CONFIG_PATH, BASE_POOL,
@@ -26,7 +20,6 @@ from qlib_project.constants import (
 from qlib_project.utils.util import load_stock_pool, send_email, load_config_from_ini
 from qlib_project.utils.secrets import get_secret
 from qlib_project.utils.email_report_utils import generate_trend_report_html
-from qlib_project.utils.backend_score_sender import build_backend_records_from_result, save_scores_to_backend
 from qlib_project.select.select_trend import filter_by_trend, get_mainboard_universe
 
 TREND_MODEL_DIR.mkdir(parents=True, exist_ok=True)
@@ -640,14 +633,6 @@ def predict_day(date_str, stock_pool_path, data_path, hold_days=5, topk=6,
     out_csv = TREND_PREDICTIONS_DIR / f"trend_picks_{pick_date}.csv"
     result[['score', 'bias_5d', 'bias_20d', 'vol_ratio']].to_csv(out_csv)
     print(f"\n💾 已保存至: {out_csv}")
-
-    # 后端批量保存
-    backend_records = build_backend_records_from_result(result, pick_date)
-    backend_response = save_scores_to_backend(backend_records)
-    if backend_response.get("success"):
-        print(f"📤 后端批量保存成功，计数: {backend_response.get('count', len(backend_records))}")
-    else:
-        print(f"⚠️ 后端批量保存未成功: {backend_response.get('message', 'unknown error')}")
 
     # 重建操作指导 (带上今日买入候选 + 大盘状态)
     guidance = build_daily_guidance(asof_date=asof_date, market_ok=market_ok, buy_result=result)

@@ -11,7 +11,6 @@
   python position_manager.py --mode=sell --code SZ002156 --shares 500 --price 13.20 [--date YYYY-MM-DD]
   python position_manager.py --mode=reset                          # 清空持仓
 """
-import sys
 import json
 import argparse
 from pathlib import Path
@@ -19,11 +18,6 @@ import pandas as pd
 import numpy as np
 
 BASE_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = BASE_DIR.parent
-SRC_ROOT = PROJECT_ROOT.parent
-for p in (str(BASE_DIR), str(PROJECT_ROOT), str(SRC_ROOT)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
 from qlib_project.constants import TREND_POSITIONS_FILE, TREND_RULES
 from qlib_project.strategy.trend_strategy import _ensure_qlib_init, _features_single_day

@@ -22,7 +22,6 @@
   # 持有股票数可配置(--max-positions), 每次买入数(--topk), 止盈止损等均可调
   python backtest_trend.py --max-positions 3 --topk 3 --stop-loss -0.06 --take-profit 0.12
 """
-import sys
 from pathlib import Path
 import argparse
 import pandas as pd
@@ -36,16 +35,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-BASE_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = BASE_DIR.parent
-SRC_ROOT = PROJECT_ROOT.parent
-for path in (str(BASE_DIR), str(PROJECT_ROOT), str(SRC_ROOT)):
-    if path not in sys.path:
-        sys.path.insert(0, path)
-try:
-    from constants import DATA_PATH, TREND_SIGNAL_FILE, TREND_RULES
-except ImportError:
-    from qlib_project.constants import DATA_PATH, TREND_SIGNAL_FILE, TREND_RULES
+from qlib_project.constants import DATA_PATH, TREND_SIGNAL_FILE, TREND_RULES
 
 # 与趋势实盘 (trend_strategy.predict_day) 共用同一买入过滤, 保证回测与实盘一致
 from qlib_project.strategy.trend_strategy import apply_trend_buy_filter

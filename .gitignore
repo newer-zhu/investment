@@ -5,6 +5,12 @@ config.ini
 !.env.example
 !config.ini.example
 
+# ===== 打包/构建产物 =====
+build/
+dist/
+*.egg-info/
+.ruff_cache/
+
 # ===== 系统/编辑器垃圾 =====
 .DS_Store
 __pycache__/

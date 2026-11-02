@@ -1,23 +1,18 @@
 from time import sleep
 import akshare as ak
 import pandas as pd
-from utils.api import get_stock_history
 from tqdm import tqdm, trange
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import datetime
 from typing import Dict, Any
-from utils.util import parse_number, throttle, safe_get, is_industry, get_prev_trade_date, load_config_from_ini, _to_qlib_instrument
-from utils.logger import logger
+from qlib_project.utils.util import parse_number, throttle, safe_get, is_industry, get_prev_trade_date, load_config_from_ini, _to_qlib_instrument
+from qlib_project.utils.logger import logger
 from pathlib import Path
 import glob
 import re
 from collections import Counter, defaultdict
 import random
-import sys
-# current_dir = Path(__file__).resolve().parent
-# if str(current_dir) not in sys.path:
-#     sys.path.append(str(current_dir))
 # ================== 0. 配置区 ==================
 PROJECT_ROOT = Path(__file__).resolve().parents[3]  # 视你的层级而定
 

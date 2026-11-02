@@ -1,11 +1,13 @@
 import pandas as pd
 from pathlib import Path
 
+from qlib_project.constants import PROJECT_ROOT
+
 # ======================
 # 配置
 # ======================
-INPUT_DIR = Path("/mnt/f/Code/investment/investment-qlib/data/fundamental/fina_indicator")
-OUTPUT_DIR = Path("/mnt/f/Code/investment/investment-qlib/data/fundamental/features")
+INPUT_DIR = PROJECT_ROOT / "data" / "fundamental" / "fina_indicator"
+OUTPUT_DIR = PROJECT_ROOT / "data" / "fundamental" / "features"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # ======================

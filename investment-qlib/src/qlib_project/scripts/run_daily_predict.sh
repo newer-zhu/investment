@@ -5,10 +5,11 @@ export PATH="/Users/zhuhongduo/miniconda3/bin:/opt/homebrew/bin:/usr/local/bin:/
 PROJECT_ROOT="/Users/zhuhongduo/Code/investment/investment-qlib"
 cd "$PROJECT_ROOT" || exit 1
 PYTHON="/Users/zhuhongduo/miniconda3/envs/qlib_env/bin/python"
-SCRIPT="$PROJECT_ROOT/src/qlib_project/scripts/run_daily_predict.py"
+# 包已 pip install -e 过, 这里再兜一层, 防止换环境后 -m 找不到包
+export PYTHONPATH="$PROJECT_ROOT/src:${PYTHONPATH:-}"
 LOG_DIR="$PROJECT_ROOT/logs"
 mkdir -p "$LOG_DIR"
 LOG="$LOG_DIR/daily_predict_$(date +%Y%m%d).log"
 # 任务执行期间禁止系统睡眠/空闲睡眠 (-i -s), 避免唤醒后跑到一半又睡回去; 结束后自动恢复空闲睡眠
-/usr/bin/caffeinate -i -s "$PYTHON" "$SCRIPT" >> "$LOG" 2>&1
+/usr/bin/caffeinate -i -s "$PYTHON" -m qlib_project.scripts.run_daily_predict >> "$LOG" 2>&1
 echo "--- done $(date '+%Y-%m-%d %H:%M:%S') ---" >> "$LOG"

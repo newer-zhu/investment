@@ -1,9 +1,6 @@
 from pathlib import Path
 
-try:
-    from qlib_project.utils.secrets import get_secret
-except ImportError:                                   # 兼容 sys.path 指向 qlib_project 的旧入口
-    from utils.secrets import get_secret
+from qlib_project.utils.secrets import get_secret
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]   # investment-qlib/
 REPO_ROOT = PROJECT_ROOT.parent                       # investment/ (repo root)

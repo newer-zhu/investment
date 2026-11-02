@@ -1,6 +1,4 @@
-import sys
 import re
-from pathlib import Path
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
 from typing import List
@@ -10,23 +8,8 @@ from qlib.data import D
 from qlib.data.filter import NameDFilter
 import pandas as pd
 
-# ================= 路径配置 =================
-BASE_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = BASE_DIR.parent
-SRC_ROOT = PROJECT_ROOT.parent
-
-for path in (str(BASE_DIR), str(PROJECT_ROOT), str(SRC_ROOT)):
-    if path not in sys.path:
-        sys.path.insert(0, path)
-
-try:
-    from constants import DATA_PATH, TRASH_POOL
-    from utils.api import get_industry_by_code
-    from utils.util import is_industry, qlib_to_tushare
-except ImportError:
-    from qlib_project.constants import DATA_PATH, TRASH_POOL
-    from qlib_project.utils.api import get_industry_by_code
-    from qlib_project.utils.util import is_industry, qlib_to_tushare
+from qlib_project.constants import DATA_PATH, TRASH_POOL
+from qlib_project.utils.util import is_industry, qlib_to_tushare
 
 
 
@@ -72,6 +55,8 @@ def filter_industry_emotion(codes: List[str]):
     目标：
     提高情绪池纯度
     """
+    # tushare 属可选依赖 (pip install -e ".[data]"), 延迟导入避免主流程被拖死
+    from qlib_project.utils.api import get_industry_by_code
 
     if not codes:
         return []

@@ -1,7 +1,7 @@
 import pandas as pd
 from pathlib import Path
-from utils.util import tushare_to_qlib
-from constants import SOURCE_PATH
+from qlib_project.utils.util import tushare_to_qlib
+from qlib_project.constants import SOURCE_PATH
 # ======================
 # 配置区
 # ======================

@@ -2,7 +2,6 @@ import os
 import gc
 import json
 from pathlib import Path
-import sys
 import pandas as pd
 import numpy as np
 import qlib
@@ -15,11 +14,6 @@ from pandas.tseries.offsets import BDay
 
 # ================== 基础路径配置 ==================
 BASE_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = BASE_DIR.parent
-SRC_ROOT = PROJECT_ROOT.parent
-for path in (str(BASE_DIR), str(PROJECT_ROOT), str(SRC_ROOT)):
-    if path not in sys.path:
-        sys.path.insert(0, path)
 
 from qlib_project.constants import (
     TRASH_POOL, BASE_POOL, DATA_PATH, CONFIG_PATH,

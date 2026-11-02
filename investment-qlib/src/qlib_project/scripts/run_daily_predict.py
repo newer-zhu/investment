@@ -10,23 +10,15 @@
   python run_daily_predict.py            # 正常执行
   python run_daily_predict.py --dry-run  # 只打印将执行的动作, 不真正跑 predict
 """
-import sys
 from pathlib import Path
 import pandas as pd
 
-BASE_DIR = Path(__file__).resolve().parent            # scripts/
-PROJECT_ROOT = BASE_DIR.parent                        # qlib_project/
-SRC_ROOT = PROJECT_ROOT.parent                        # src/
-for p in (str(BASE_DIR), str(PROJECT_ROOT), str(SRC_ROOT)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
 import qlib
 from qlib.data import D
-from qlib_project.constants import DATA_PATH, BASE_POOL
+from qlib_project.constants import DATA_PATH, BASE_POOL, PROJECT_ROOT
 from qlib_project.strategy.trend_strategy import predict_day, _ensure_qlib_init
 
-LOG_DIR = PROJECT_ROOT.parent.parent / "logs"         # investment-qlib/logs
+LOG_DIR = PROJECT_ROOT / "logs"                       # investment-qlib/logs
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 STATE_FILE = LOG_DIR / ".daily_predict_last.txt"
 

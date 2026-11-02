@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qlib-project"
+version = "0.1.0"
+description = "A 股趋势跟踪策略 (Qlib + LightGBM)"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "qlib>=0.9.7",
+    "pandas>=2.0",
+    "numpy>=1.24,<3",
+    "lightgbm>=4.0",
+    "scipy>=1.10",
+    "holidays>=0.40",
+    "python-dateutil>=2.8",
+]
+
+[project.optional-dependencies]
+# 财务数据补充链路 (utils/api.py, scripts/dump/*) 才需要
+data = ["tushare>=1.4", "akshare>=1.17"]
+dev = ["pytest>=7", "ruff>=0.5"]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["qlib_project*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+
+[tool.ruff.lint]
+# 只开最基础的错误检测, 避免一次性改动过大
+select = ["E9", "F63", "F7", "F82"]

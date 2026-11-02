@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 每日 21:00 数据更新: 在 Docker 容器 quirky_joliot 内跑 dump_qlib_bin.sh /
+# 数据更新: 在 Docker 容器 quirky_joliot 内跑 dump_qlib_bin.sh /
 # 输出写进挂载的 investment-qlib/data/source (predict 读取的 qlib_bin)
 # 注意: 由 run_daily_pipeline.sh 调用, 单独跑也可以。
 export PATH="/Users/zhuhongduo/miniconda3/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"

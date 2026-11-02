@@ -1,16 +1,12 @@
 from __future__ import annotations   # Python 3.9 兼容 `pd.DataFrame | None`
 
-import sys
-import os
-sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
-
 import time
 from pathlib import Path
 import pandas as pd
 from tqdm import tqdm
 import tushare as ts
-from utils.util import tushare_to_qlib 
-from utils.secrets import require_secret
+from qlib_project.utils.util import tushare_to_qlib
+from qlib_project.utils.secrets import require_secret
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
 SOURCE_PATH = PROJECT_ROOT / "data" / "cache" / "stock_basic.csv"

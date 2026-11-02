@@ -2,9 +2,7 @@
 趋势跟踪股票池筛选
 思路：选出已经形成上升趋势的股票（动量延续），而非超跌反弹
 """
-import sys
 import re
-from pathlib import Path
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
 from typing import List
@@ -14,17 +12,7 @@ from qlib.data import D
 import pandas as pd
 import numpy as np
 
-BASE_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = BASE_DIR.parent
-SRC_ROOT = PROJECT_ROOT.parent
-for path in (str(BASE_DIR), str(PROJECT_ROOT), str(SRC_ROOT)):
-    if path not in sys.path:
-        sys.path.insert(0, path)
-
-try:
-    from constants import DATA_PATH, TREND_POOL
-except ImportError:
-    from qlib_project.constants import DATA_PATH, TREND_POOL
+from qlib_project.constants import DATA_PATH, TREND_POOL
 
 _MAINBOARD_RE = re.compile(
     r'^SH[69](?!88|89)\d{5}$'

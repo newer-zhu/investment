@@ -1,17 +1,12 @@
 import time
 from pathlib import Path
-import sys
-
-# Ensure package imports work when running this script directly.
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
 
 import pandas as pd
 from tqdm import tqdm
 import tushare as ts
 
-from utils.util import tushare_to_qlib
-from constants import SOURCE_PATH, TUSHARE_TOKEN
+from qlib_project.utils.util import tushare_to_qlib
+from qlib_project.constants import SOURCE_PATH, TUSHARE_TOKEN
 
 # ======================
 # 1. TuShare 初始化
