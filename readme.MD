@@ -69,17 +69,26 @@ $PY -m qlib_project.select.build_base_pool --industry tech   # 再叠科技行�
 # 回测
 $PY -m qlib_project.backtest.backtest_trend
 
+# 判断某天是否 A 股交易日（周末/法定节假日 → 不跑流水线）
+$PY -m qlib_project.scripts.is_trading_day               # 今天
+$PY -m qlib_project.scripts.is_trading_day --date 2026-10-05
+
 # 持仓与操作指导
 $PY -m qlib_project.strategy.position_manager --mode=status
 $PY -m qlib_project.strategy.position_manager --mode=buy --code SZ002156 --shares 500 --price 12.34
 ```
 
-每日流水线由 launchd 触发：`run_daily_pipeline.sh`（数据更新 → [周一刷新基础池] → 预测），日志在 `investment-qlib/logs/`。
+每日流水线由 launchd 触发（每天 **22:00**）：`run_daily_pipeline.sh` → 非交易日短路 → 数据更新 →
+[周一刷新基础池] → 预测，日志在 `investment-qlib/logs/`。需要强制跑（周末/节假日补数据）用
+`FORCE=1 /bin/zsh src/qlib_project/scripts/run_daily_pipeline.sh`。
 
 ## 已知限制
 
 - `TUSHARE_TOKEN` 相关的 `utils/api.py`、`scripts/dump/*` 需要 `pip install -e ".[data]"` 装 `tushare`；
   当前 conda 环境未安装，这些脚本属于财务数据补充链路，主流程（数据更新/预测/回测/持仓）不依赖。
 - 财务数据脚本产出的 `data/fundamental/` 目录当前为空，说明该链路未在本机跑通。
-- launchd 定时为每天 13:42（`com.investment.trendpipeline.plist`），跑的是"先用昨日数据更新、再预测"；
-  若想改成收盘后执行（如 21:00 之后），需同时改 plist 与 `run_daily_data_update.sh` 的容器状态假设。
+- launchd 定时为每天 22:00（`~/Library/LaunchAgents/com.investment.trendpipeline.plist`），收盘后跑，
+  当天数据当天出信号。非交易日（周末 / 法定节假日）由 `is_trading_day` 短路跳过；判断不出时按交易日处理。
+- 数据更新依赖容器 `quirky_joliot` 内 `dolt fetch origin master` 从 dolthub S3 拉增量，
+  境内网络偶发失败（日志里表现为 `Get "https://dolthub-chunks-prod.s3..."` 超时，重试 3 次后放弃）。
+  失败时 pipeline 只跳过 predict、不动旧数据，需要时可手动重跑或给容器配代理。
