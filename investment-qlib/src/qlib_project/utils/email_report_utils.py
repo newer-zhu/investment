@@ -254,8 +254,14 @@ def _render_operation_guidance(g) -> str:
 
     mkt_ok = g.get("market_ok", True)
     buy_paused = bool(g.get("buy_paused")) or not mkt_ok
-    mkt_txt = ("🟢 大盘在 MA20 上方" if mkt_ok
-               else "🔴 大盘在 MA20 下方 → 暂停买入 (与回测风控口径一致)")
+    _c, _m = g.get("market_close"), g.get("market_ma20")
+    if mkt_ok:
+        mkt_txt = "🟢 大盘在 MA20 上方"
+    elif _c is not None and _m is not None and _c >= _m:
+        # 加了滞回带后, 闸门关闭时指数可能仍略高于 MA20 (在缓冲带内), 不能说"在下方"
+        mkt_txt = "🟡 大盘刚站上 MA20 但未超出滞回带上沿 → 暂停买入 (与回测风控口径一致)"
+    else:
+        mkt_txt = "🔴 大盘在 MA20 下方 → 暂停买入 (与回测风控口径一致)"
     if g.get("market_close") is not None:
         mkt_txt += f"　HS300 {g['market_close']:.2f} / MA20 {g['market_ma20']:.2f}"
     mkt_color = "#27ae60" if mkt_ok else "#e74c3c"

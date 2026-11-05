@@ -58,6 +58,17 @@ TREND_RULES = {
     # market_exit=True:       大盘收盘 < MA20 时"全仓离场"(更激进, 与上者可叠加)
     "use_market_filter": True,
     "market_exit": False,
+    # 闸门滞回带 (防 whipsaw): 收盘跌破 MA20*(1-buffer) 才关, 站上 MA20*(1+buffer) 才开,
+    # 中间地带维持原状态; confirm = 需要连续多少天确认才真正翻态。
+    # buffer=0 且 confirm=1 → 等价于原逻辑 (close>=MA20), 便于回测对照。
+    #
+    # 为什么取 1%: 2026 全年实测(见 readme "闸门滞回带") buffer 0/1%/2% 的翻态次数 27/13/7,
+    # 收益单调走好, 但 2% 的增量几乎全部来自 6-8 月一段, 且进出场各滞后 3/2 天
+    # (V 型反转时会踏空第一波); 1% 的增益分散在 1/3/4/5/8 月, 代价仅 进场滞后 1.2 天、
+    # 离场滞后 0.2 天 —— 用最小的滞后换掉一半的 whipsaw, 是"稳"与"敏"的折中点。
+    # confirm=2 在 buffer=0 时反而更差(-16% vs -10.6%), 收益不稳定, 故保持 1。
+    "market_gate_buffer": 0.01,
+    "market_gate_confirm": 1,
     # 止损/趋势破坏卖出后, 多少自然日内禁止重买同一只票 (防 whipsaw, 回测与实盘共用)
     "stop_cooldown_days": 3,
     "signal_max_age": 10,

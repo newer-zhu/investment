@@ -611,17 +611,14 @@ def predict_day(date_str, stock_pool_path, data_path, hold_days=None, topk=None,
         return None
     print(f"\n📈 趋势预测, 决策基准日: {pd.Timestamp(asof_date).date()}")
 
-    # 大盘 MA20 状态 (与回测同一判定: asof 收盘 vs MA20)。
+    # 大盘 MA20 状态 (与回测同一个状态机 utils.market_gate: asof 收盘 vs MA20, 含滞回带/连续确认)。
     # 无论风控开关是否打开都要取: 邮件/持仓指导需要真实显示大盘位置, 否则关掉风控后会误报"健康"。
-    market_ok = True
-    try:
-        mkt = D.features(["SH000300"], ["$close", "Mean($close, 20)"],
-                         start_time=asof_date, end_time=asof_date)
-        if mkt is not None and not mkt.empty:
-            row = mkt.iloc[0]
-            market_ok = bool(row["$close"] >= row["Mean($close, 20)"])
-    except Exception as e:
-        print(f"⚠️ 获取大盘数据失败 (按风控失效处理, 照常出信号): {e}")
+    # 闸门状态不落盘, 而是回放最近 250 天重算 —— 避免状态文件与回测漂移。
+    from qlib_project.utils.market_gate import gate_on_date
+
+    gate_buf = float(TREND_RULES["market_gate_buffer"])
+    gate_cfm = int(TREND_RULES["market_gate_confirm"])
+    market_ok, hs_close, hs_ma20 = gate_on_date(asof_date, buffer=gate_buf, confirm=gate_cfm)
 
     # 仓位管理: 生成持仓操作指导 (含大盘状态提醒)
     from qlib_project.strategy.position_manager import build_daily_guidance
@@ -634,7 +631,13 @@ def predict_day(date_str, stock_pool_path, data_path, hold_days=None, topk=None,
     if use_market_filter and not market_ok:
         guidance = build_daily_guidance(
             asof_date=asof_date, market_ok=False, buy_result=None, buy_paused=True)
-        print(f"\n⛔ 大盘在 MA20 下方 ({pick_date}) → 暂停买入 (与回测风控口径一致, 今日不出推荐)")
+        _pos = ("在 MA20 下方" if (hs_close is not None and hs_ma20 is not None
+                                  and hs_close < hs_ma20)
+                else f"未站上 MA20+{gate_buf:.0%} 缓冲带")
+        _num = (f", HS300 {hs_close:.2f} / MA20 {hs_ma20:.2f}"
+                if hs_close is not None and hs_ma20 is not None else "")
+        print(f"\n⛔ 大盘{_pos} ({pick_date}{_num}) → 暂停买入 "
+              f"(与回测风控口径一致, 今日不出推荐)")
         _send_trend_report_email(pick_date, None, 0, guidance)
         return None
 

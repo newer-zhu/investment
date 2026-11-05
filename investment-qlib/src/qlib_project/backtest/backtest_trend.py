@@ -36,6 +36,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from qlib_project.constants import DATA_PATH, TREND_SIGNAL_FILE, TREND_RULES, TREND_BACKTEST_SUMMARY
+from qlib_project.utils.market_gate import gate_series, compute_gate
 
 # 与趋势实盘 (trend_strategy.predict_day) 共用同一套买入过滤与行情读取, 保证回测与实盘一致。
 # _limit_up_threshold / _features_single_day 曾在本文件各写一份, 已统一到实盘侧单一来源。
@@ -47,6 +48,12 @@ from qlib_project.strategy.trend_strategy import (
 # ============================================================
 # 策略
 # ============================================================
+# 逐笔平仓汇总 (backtest() 不返回策略实例, 用模块级 list 把明细带回 main 做统计)
+TRADE_SINK: list = []
+# 闸门翻态次数等运行期统计 (同上, 供 main 汇总)
+GATE_STATS: dict = {}
+
+
 class TrendBacktestStrategy(BaseStrategy):
     """
     趋势跟踪回测策略
@@ -67,7 +74,8 @@ class TrendBacktestStrategy(BaseStrategy):
                  stop_loss=-0.08, take_profit=0.10, trend_exit=True,
                  min_price=1.0, signal_max_age=10, use_market_filter=False,
                  vol_ratio_max=1.5, trend_break_min_hold=2,
-                 market_exit=True, trend_exit_ma=10, trend_exit_buffer=0.01, **kwargs):
+                 market_exit=True, trend_exit_ma=10, trend_exit_buffer=0.01,
+                 market_gate_buffer=0.0, market_gate_confirm=1, **kwargs):
         self.signal = signal
         self.topk = topk
         self.max_positions = max_positions
@@ -83,6 +91,8 @@ class TrendBacktestStrategy(BaseStrategy):
         self.market_exit = market_exit                    # 大盘<MA20 时全仓离场
         self.trend_exit_ma = trend_exit_ma                # 趋势破坏均线周期(5/10)
         self.trend_exit_buffer = trend_exit_buffer        # 趋势破坏缓冲带(收盘需跌破均线该比例才触发)
+        self.market_gate_buffer = float(market_gate_buffer)   # 闸门滞回带半宽(0=原逻辑)
+        self.market_gate_confirm = int(market_gate_confirm)   # 闸门翻态需连续确认天数
 
         # 持仓簿记 (只记录实际成交的持仓)
         self.holding_days: dict = {}     # stock -> 已持有天数
@@ -93,6 +103,10 @@ class TrendBacktestStrategy(BaseStrategy):
         # 原先复用 last_update_date 判断, 但它在步骤2已经被置为当日值 → 判断恒为 False,
         # 导致 _market_ok 永远停在初始值 True, "暂停买入/市场风控离场"两个开关从未生效。
         self._market_date = None
+        # 闸门状态缓存: 一次性算出整段(含 warmup)的 MA20 闸门序列, 逐日查表。
+        # 与实盘 gate_on_date 用同一个状态机, 且都带同样的历史 warmup, 结果严格一致。
+        self._gate_map = None
+        self._gate_count = 0        # 翻态次数(用于对照实验的 whipsaw 统计)
 
         # 交易日志 (用于胜率统计)
         self.trades = []                 # list[dict]
@@ -106,6 +120,40 @@ class TrendBacktestStrategy(BaseStrategy):
         # 缓存交易日历, 用于计算"决策基准日"(上一交易日, 收盘后才出信号/决策)
         self.cal = D.calendar()
         super().__init__(**kwargs)
+
+    # ---------------- 大盘闸门 ----------------
+    def _market_ok_on(self, asof_ts):
+        """返回 asof 日大盘闸门状态 (True=可买入)。
+
+        整段闸门序列一次性算好并缓存: 起点取信号首日往前 60 天做 warmup,
+        终点取信号末日往后 15 天, 覆盖整个回测窗口。逐日查表, 不再每天查库。
+        状态机与实盘 gate_on_date 完全一致 (utils/market_gate.compute_gate)。
+        """
+        if self._gate_map is None:
+            sig_idx = pd.to_datetime(self.signal.index.get_level_values("datetime"))
+            lo = sig_idx.min() - pd.Timedelta(days=60)
+            hi = sig_idx.max() + pd.Timedelta(days=15)
+            ser = gate_series(lo, hi, buffer=self.market_gate_buffer,
+                              confirm=self.market_gate_confirm)
+            if ser.empty:
+                print("⚠️ 大盘闸门序列为空 (取不到 SH000300 行情) → 按健康处理, 不拦截")
+                self._gate_map = {}
+            else:
+                oks = ser["ok"].to_numpy()
+                flips = int((oks[1:] != oks[:-1]).sum())
+                self._gate_count = flips
+                GATE_STATS["flips"] = flips
+                self._gate_map = {d.strftime("%Y-%m-%d"): bool(v)
+                                  for d, v in zip(ser.index, ser["ok"])}
+                print(f"🚦 闸门参数: 滞回带 {self.market_gate_buffer:.1%} / "
+                      f"连续确认 {self.market_gate_confirm} 天 → 区间内翻态 {flips} 次")
+                # 打印当前参数下的开关日期, 便于直观对照 whipsaw 是否减少
+                prev = None
+                for d, v in self._gate_map.items():
+                    if prev is not None and v != prev:
+                        print(f"🚦 [{d}] 闸门{'关闭 → 暂停买入' if not v else '打开 → 恢复买入'}")
+                    prev = v
+        return self._gate_map.get(pd.Timestamp(asof_ts).strftime("%Y-%m-%d"), True)
 
     # ---------------- 持仓获取 ----------------
     def get_current_holdings(self):
@@ -162,7 +210,7 @@ class TrendBacktestStrategy(BaseStrategy):
                         opened = self.trade_open.pop(stock_id)
                         entry_px = float(opened["price"]) or float("nan")
                         _ok_entry = bool(entry_px) and np.isfinite(entry_px)
-                        self.trades.append({
+                        _rec = {
                             "code": stock_id,
                             "buy_date": opened["date"],
                             "sell_date": pend.get("date", trade_date_str),
@@ -171,7 +219,11 @@ class TrendBacktestStrategy(BaseStrategy):
                             "sell_price": float(trade_price),
                             "pnl": (float(trade_price) / entry_px - 1) if _ok_entry else 0.0,
                             "reason": pend.get("reason", "?"),
-                        })
+                        }
+                        self.trades.append(_rec)
+                        # 同时写入模块级汇总表: backtest() 只返回 report/indicator,
+                        # 拿不到策略实例, 靠这个把逐笔交易带回 main() 做胜率统计。
+                        TRADE_SINK.append(dict(_rec))
 
         current_holdings = self.get_current_holdings()
 
@@ -201,18 +253,15 @@ class TrendBacktestStrategy(BaseStrategy):
         # 大盘 MA20 风控 (每日一次): 供"暂停买入"与"市场风控离场"共用
         # 注意用独立的 _market_date 判断(不能用 last_update_date, 它在步骤2已等于当日)
         if (self.use_market_filter or self.market_exit) and self._market_date != trade_date_str:
-            mkt = D.features(["SH000300"], ["$close", "Mean($close, 20)"],
-                             start_time=asof_date, end_time=asof_date)
-            if mkt is not None and not mkt.empty:
-                row = mkt.iloc[0]
-                prev_ok = self._market_ok
-                self._market_ok = bool(row["$close"] >= row["Mean($close, 20)"])
-                if prev_ok and not self._market_ok:
-                    print(f"[{trade_date_str}] ⚠️ 大盘跌破 MA20 (asof {asof_str}) "
-                          f"→ 暂停买入")
-                elif not prev_ok and self._market_ok:
-                    print(f"[{trade_date_str}] ✅ 大盘重回 MA20 (asof {asof_str}) → 恢复买入")
-                self._market_date = trade_date_str
+            ok_now = self._market_ok_on(asof_date)
+            prev_ok = self._market_ok
+            self._market_ok = ok_now
+            if prev_ok and not ok_now:
+                print(f"[{trade_date_str}] ⚠️ 大盘跌破 MA20 (asof {asof_str}) "
+                      f"→ 暂停买入")
+            elif not prev_ok and ok_now:
+                print(f"[{trade_date_str}] ✅ 大盘重回 MA20 (asof {asof_str}) → 恢复买入")
+            self._market_date = trade_date_str
 
         # 市场风险离场: 大盘<MA20 时全仓卖出 (避免7月式 beta 回撤; 决策只用 asof 收盘, 无前视)
         if self.market_exit and not self._market_ok and current_holdings:
@@ -374,7 +423,13 @@ def main():
     parser.add_argument("--market-filter", type=int, default=int(TREND_RULES["use_market_filter"]), help="大盘MA20风控(1开0关)")
     parser.add_argument("--market-exit", type=int, default=int(TREND_RULES["market_exit"]),
                         help="大盘<MA20时全仓离场(1开0关, 叠加暂停买入降低beta回撤)")
+    parser.add_argument("--gate-buffer", type=float, default=TREND_RULES["market_gate_buffer"],
+                        help="闸门滞回带半宽: 跌破MA20*(1-b)才关, 站上MA20*(1+b)才开 (0=关闭滞回)")
+    parser.add_argument("--gate-confirm", type=int, default=TREND_RULES["market_gate_confirm"],
+                        help="闸门翻态需连续确认的交易日数 (1=当日翻转)")
     args = parser.parse_args()
+    TRADE_SINK.clear()          # 同一进程内多次回测时避免明细累加
+    GATE_STATS.clear()
 
     qlib.init(provider_uri=str(DATA_PATH), region="cn")
     pred_path = Path(args.pred) if args.pred else TREND_SIGNAL_FILE
@@ -430,6 +485,8 @@ def main():
             "trend_break_min_hold": args.trend_break_min_hold,
             "use_market_filter": bool(args.market_filter),
             "market_exit": bool(args.market_exit),
+            "market_gate_buffer": args.gate_buffer,
+            "market_gate_confirm": args.gate_confirm,
             "min_price": TREND_RULES["min_price"],
             "signal_max_age": TREND_RULES["signal_max_age"],
         },
@@ -491,13 +548,28 @@ def main():
     cost = report_df["turnover"].mean() * (0.0005 + 0.001) * 252
     print(f"  年化成本:   ~{cost:.2%}")
 
+    # ---------- 逐笔交易统计 (胜率 / 盈亏比 / 卖出原因分布) ----------
+    if TRADE_SINK:
+        _tdf = pd.DataFrame(TRADE_SINK)
+        _p = _tdf["pnl"].astype(float)
+        _win = _p > 0
+        _avg_w = _p[_win].mean() if _win.any() else 0.0
+        _avg_l = _p[~_win].mean() if (~_win).any() else 0.0
+        _pf = (abs(_avg_w / _avg_l) if _avg_l else float("inf"))
+        print(f"\n🧾 交易统计: {len(_tdf)} 笔  胜率 {_win.mean():.1%}  "
+              f"平均 {_p.mean():+.2%}  盈亏比 {_pf:.2f}")
+        _by = _tdf.groupby("reason")["pnl"].agg(["count", "mean"])
+        for _r, _row in _by.sort_values("count", ascending=False).iterrows():
+            print(f"     {_r:<8} {int(_row['count']):>3} 笔  平均 {_row['mean']:+.2%}")
+
     trend_exit_desc = (f"开(MA{args.trend_exit_ma}, 缓冲{args.trend_exit_buffer:.0%}, "
                        f"最短持有{args.trend_break_min_hold}日)" if args.trend_exit else "关")
     print(f"\n📈 配置: topk={args.topk} 持仓上限={args.max_positions} 持有={args.hold_days}日 "
           f"止损={args.stop_loss:+.0%} 止盈={args.take_profit:+.0%} "
           f"趋势破坏退出={trend_exit_desc} "
           f"MA20风控={'开' if args.market_filter else '关'}"
-          f"{' + 全仓离场' if args.market_exit else ''}")
+          f"{' + 全仓离场' if args.market_exit else ''} "
+          f"闸门滞回={args.gate_buffer:.1%}/确认{args.gate_confirm}日")
 
     # 月度收益
     monthly = report_df["return"].resample("ME").apply(lambda x: (1 + x).prod() - 1)
@@ -533,6 +605,8 @@ def main():
             "trend_break_min_hold": args.trend_break_min_hold,
             "use_market_filter": bool(args.market_filter),
             "market_exit": bool(args.market_exit),
+            "market_gate_buffer": args.gate_buffer,
+            "market_gate_confirm": args.gate_confirm,
         },
         "stats": {
             "cum_return": float(total - 1),
@@ -541,6 +615,10 @@ def main():
             "sharpe": float(sharpe),
             "mdd": float(mdd),
             "turnover": float(report_df['turnover'].mean()),
+            "trades": int(len(_tdf)) if TRADE_SINK else 0,
+            "win_rate": float(_win.mean()) if TRADE_SINK else None,
+            "avg_pnl": float(_p.mean()) if TRADE_SINK else None,
+            "gate_flips": int(GATE_STATS.get("flips", 0)),
         },
         "benchmark_cum": _bm_total,
         "monthly": [

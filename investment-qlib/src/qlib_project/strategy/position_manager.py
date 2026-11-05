@@ -128,21 +128,16 @@ def _infer_exit_reason(h, price, date_str, rules=None):
 def _market_status(asof_date):
     """返回 (market_ok, hs300_close, hs300_ma20); 取不到大盘数据时视为健康 (fail-open)。
 
+    判定与回测/预测共用 utils.market_gate (含滞回带与连续确认), 不再各写一份:
+    否则加了滞回之后, 这里仍用裸 MA20, 邮件显示的大盘状态会和实际闸门对不上。
+
     注意 fail-open 只影响"是否暂停买入", 不会误清仓 (market_exit 关闭时)。
     """
-    try:
-        mkt = D.features(["SH000300"], ["$close", "Mean($close, 20)"],
-                         start_time=asof_date, end_time=asof_date)
-        if mkt is None or mkt.empty:
-            return True, None, None
-        row = mkt.iloc[0]
-        close, ma20 = float(row["$close"]), float(row["Mean($close, 20)"])
-        if not np.isfinite(close) or not np.isfinite(ma20):
-            return True, None, None
-        return bool(close >= ma20), close, ma20
-    except Exception as e:                      # 数据缺失/qlib 未初始化: 不因大盘探测失败而中断指导生成
-        print(f"⚠️ 获取大盘数据失败 (按健康处理): {e}")
-        return True, None, None
+    from qlib_project.utils.market_gate import gate_on_date
+
+    return gate_on_date(asof_date,
+                        buffer=float(TREND_RULES["market_gate_buffer"]),
+                        confirm=int(TREND_RULES["market_gate_confirm"]))
 
 
 def _held_days(entry_date, asof_ts, cal=None):
@@ -244,10 +239,11 @@ def build_daily_guidance(asof_date, market_ok=None, buy_result=None, rules=None,
     cal = D.calendar()
     asof_ts = pd.Timestamp(asof_date)
 
+    # 大盘状态: 数值总取(邮件要显示 HS300/MA20, 且判断"缓冲带内"需要两者),
+    # 但 market_ok 以调用方传入的为准 (predict_day 已经算过, 避免两处口径不一致)。
+    _probe_ok, mkt_close, mkt_ma20 = _market_status(asof_ts)
     if market_ok is None:
-        market_ok, mkt_close, mkt_ma20 = _market_status(asof_ts)
-    else:
-        mkt_close, mkt_ma20 = None, None
+        market_ok = _probe_ok
 
     # 闸门状态: 未显式指定时按规则自动判定 (回测 use_market_filter=True 且大盘<MA20 → 暂停买入)
     if buy_paused is None:
@@ -372,7 +368,7 @@ def main():
     # status
     g = build_daily_guidance(args.date)
     print(f"决策基准日: {g['asof_date']}")
-    mkt = "🟢 健康" if g["market_ok"] else "🔴 风险 (大盘在 MA20 下方)"
+    mkt = "🟢 健康" if g["market_ok"] else "🔴 风险 (未站上 MA20+滞回带)"
     mkt_v = f"HS300={g['market_close']} MA20={g['market_ma20']}" if g["market_close"] is not None else ""
     print(f"大盘: {mkt}  {mkt_v}")
     if g.get("buy_paused"):
