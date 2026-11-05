@@ -135,6 +135,23 @@ $PY -m qlib_project.strategy.position_manager --mode=sell --code SZ002156 --shar
 `06-01~08-18`（闸门基本开着，看策略 α）与 `08-19~11-04`（闸门关闭，看风控是否兜住）。
 α 只看"闸门打开时的超额"，风控只看"闸门关闭时是否不再亏"。
 
+### 信号跟不上行情怎么办（增量补信号）
+
+回测能跑多远取决于 `data/models/trend/lgb_trend_pred.pkl` 里的信号，而不是行情数据。
+信号落后时无需重跑全量 `roll`（2~3 小时，且是**整文件覆盖**，只 roll 一小段会把历史冲掉）：
+
+```bash
+# 只补最近两周 (约 5~9 分钟), 结果 merge 进已有信号文件, 历史原样保留
+$PY -m qlib_project.strategy.trend_strategy --mode roll --append \
+    --test_start 2026-10-26 --test_end 2026-11-04
+
+# 不给日期时: --append 默认补最近 4 周
+$PY -m qlib_project.strategy.trend_strategy --mode roll --append
+```
+
+重叠日期用本次新算的覆盖（同一周重训结果应当一致，用新的更保险），窗口外历史不动。
+周一 22:00 的流水线会在 `predict` 之后自动补最近 14 天，所以正常情况下回测最多落后一周。
+
 ## 已知限制
 
 - `TUSHARE_TOKEN` 相关的 `utils/api.py`、`scripts/dump/*` 需要 `pip install -e ".[data]"` 装 `tushare`；

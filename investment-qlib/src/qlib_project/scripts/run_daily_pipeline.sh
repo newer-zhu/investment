@@ -40,6 +40,15 @@ if /usr/bin/caffeinate -i -s /bin/zsh "$SCRIPTS/run_daily_data_update.sh"; then
       || echo "[$(date '+%F %T')] ⚠️ 基础池刷新失败, 沿用旧文件" >> "$LOG"
   fi
   /usr/bin/caffeinate -i -s /bin/zsh "$SCRIPTS/run_daily_predict.sh"
+  # 周一增量补信号 (放在 predict 之后, 不拖慢当天的邮件):
+  # 只影响"回测能跑到哪天", 不影响实盘 predict; 失败只告警, 信号文件保持原样。
+  # 全量 roll 要 2-3 小时, 增量只训练最近两周, 约 5-9 分钟。
+  if [ "$(date +%u)" = "1" ]; then
+    echo "[$(date '+%F %T')] 周一: 增量补信号 (最近 14 天, --append)" >> "$LOG"
+    "$PYTHON" -m qlib_project.strategy.trend_strategy --mode roll --append \
+      --test_start "$(date -v-14d +%Y-%m-%d)" --test_end "$(date +%Y-%m-%d)" >> "$LOG" 2>&1 \
+      || echo "[$(date '+%F %T')] ⚠️ 增量补信号失败, 回测信号沿用旧文件" >> "$LOG"
+  fi
 else
   echo "[$(date '+%F %T')] ❌ 数据更新失败, 本次跳过 predict" >> "$LOG"
 fi

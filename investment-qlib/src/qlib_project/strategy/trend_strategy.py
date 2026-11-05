@@ -436,15 +436,26 @@ def _run_week_cycle(base_pool, ws, we, test_end, hold_days, cal):
 
 
 # ================== 滚动训练 ==================
-def roll_train(test_start, test_end, stock_pool_path, data_path, hold_days=5):
+def roll_train(test_start, test_end, stock_pool_path, data_path, hold_days=5, append=False):
+    """滚动训练并写信号文件。
+
+    append=True (增量补信号): 只训练 [test_start, test_end] 内的周次, 结果 merge 进已有
+    TREND_SIGNAL_FILE —— 重叠日期用**本次新算的**覆盖(同一周重训结果应一致, 换成新算的更保险),
+    窗口之外的历史信号原样保留。全量模式仍是整文件覆盖。
+    """
     print(f"\n{'='*60}")
-    print(f"📈 趋势滚动训练: {test_start} → {test_end}")
+    print(f"📈 趋势滚动训练{' (增量)' if append else ''}: {test_start} → {test_end}")
     print(f"{'='*60}")
     _ensure_qlib_init(data_path)
 
     cal = D.calendar(start_time="2021-01-01", end_time="2027-12-31")
     test_start_dt = pd.Timestamp(test_start)
     test_end_dt = pd.Timestamp(test_end)
+
+    # 增量模式把起点回退到所在周的周一: date_range(freq='W-MON') 从起点之后第一个周一起,
+    # 若起点是周中(如 10-29), 那一周的信号会被整段漏掉。
+    if append:
+        test_start_dt = test_start_dt - pd.Timedelta(days=test_start_dt.weekday())
 
     week_starts = pd.date_range(start=test_start_dt, end=test_end_dt, freq="W-MON")
     if len(week_starts) == 0:
@@ -476,11 +487,40 @@ def roll_train(test_start, test_end, stock_pool_path, data_path, hold_days=5):
         all_predictions.append(cycle["pred"])
         print(f"       {cycle['ws']}~{cycle['we']}: {len(cycle['pred'])} 条信号")
 
+    if not all_predictions:
+        print("❌ 本次窗口无有效训练/预测结果 (数据不足), 信号文件保持不变")
+        return None
+
     final_pred = pd.concat(all_predictions)
     final_pred = final_pred[~final_pred.index.duplicated(keep='first')].sort_index()
 
+    if append and TREND_SIGNAL_FILE.exists():
+        try:
+            old = pd.read_pickle(TREND_SIGNAL_FILE)
+            if isinstance(old, pd.Series):
+                old = old.to_frame("score")
+            _old_n = len(old)
+            _old_range = (str(old.index.get_level_values("datetime").min())[:10],
+                          str(old.index.get_level_values("datetime").max())[:10])
+            # 重叠日期以本次新算的为准 (keep='last'), 窗口外历史原样保留
+            merged = pd.concat([old, final_pred])
+            merged = merged[~merged.index.duplicated(keep='last')].sort_index()
+            _new_n = len(final_pred)
+            _covered = _old_n + _new_n - len(merged)
+            print(f"\n🔀 增量合并: 原有 {_old_n} 条 ({_old_range[0]}~{_old_range[1]}) "
+                  f"+ 本次 {_new_n} 条 → {len(merged)} 条 "
+                  f"(新增 {len(merged) - _old_n}, 覆盖 {_covered})")
+            final_pred = merged
+        except Exception as e:
+            print(f"⚠️ 读取已有信号失败 ({e}), 退化为整文件覆盖")
+    elif append:
+        print(f"ℹ️ {TREND_SIGNAL_FILE} 不存在 → 本次按全量写入")
+
     final_pred.to_pickle(str(TREND_SIGNAL_FILE))
-    print(f"\n✅ 趋势滚动训练完成: {len(final_pred)} 条 → {TREND_SIGNAL_FILE}")
+    _rng = (str(final_pred.index.get_level_values("datetime").min())[:10],
+            str(final_pred.index.get_level_values("datetime").max())[:10])
+    print(f"\n✅ 趋势滚动训练完成: {len(final_pred)} 条 ({_rng[0]}~{_rng[1]}) → {TREND_SIGNAL_FILE}")
+    return final_pred
 
 
 # ================== 邮件发送 ==================
@@ -673,8 +713,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", type=str, choices=["roll", "predict"], default="predict")
     parser.add_argument("--date", type=str, default=pd.Timestamp.now().strftime('%Y-%m-%d'))
-    parser.add_argument("--test_start", type=str, default="2026-01-01")
-    parser.add_argument("--test_end", type=str, default="2026-10-30")
+    parser.add_argument("--test_start", type=str, default=None,
+                        help="滚动训练起点; 省略时: 全量=2026-01-01, 增量(--append)=最近 4 周")
+    parser.add_argument("--test_end", type=str, default=None, help="滚动训练终点; 省略=今天")
+    parser.add_argument("--append", action="store_true",
+                        help="增量模式: 只训练该窗口内的周次, 结果 merge 进已有信号文件 (不覆盖历史)")
     parser.add_argument("--hold_days", type=int, default=TREND_RULES["hold_days"])
     parser.add_argument("--topk", type=int, default=TREND_RULES["topk"])
     parser.add_argument("--market-filter", type=int, default=int(TREND_RULES["use_market_filter"]),
@@ -684,7 +727,12 @@ if __name__ == "__main__":
     if args.mode == "roll":
         # 基础池传 BASE_POOL(仅主板/行业过滤, 不含动态量价过滤):
         # roll 内部每周按当时行情重新趋势选股; 若文件不存在则自动退回全主板候选。
-        roll_train(args.test_start, args.test_end, BASE_POOL, DATA_PATH, args.hold_days)
+        # 增量(--append): 只补最近一段的周次, 历史信号保留 → 用于让回测跟上最新行情。
+        _today = pd.Timestamp.now().normalize()
+        _start = args.test_start or ((_today - pd.Timedelta(days=28)).strftime('%Y-%m-%d')
+                                     if args.append else "2026-01-01")
+        _end = args.test_end or _today.strftime('%Y-%m-%d')
+        roll_train(_start, _end, BASE_POOL, DATA_PATH, args.hold_days, append=args.append)
     elif args.mode == "predict":
         # ===== 单日预测模式: 与 roll 回测同一逻辑 =====
         # 每次运行训练"目标日期权威信号所在周"的模型(训练数据只到本周之前), 无前视。
