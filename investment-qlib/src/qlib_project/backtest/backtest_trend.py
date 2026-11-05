@@ -528,11 +528,14 @@ def main():
     mdd = (cum / cum.cummax() - 1).min()
 
     # 基准: 直接用沪深300计算(不依赖 qlib indicator 内部结构)
+    # 必须显式把日期设成索引: 原写法 reset_index 后用了 RangeIndex, 画图时 x 轴从 0 起算
+    # (被当成 1970 年), 横轴被拉成半个世纪, 曲线缩成一条竖线。
     bench_cum = pd.Series(dtype=float)
     _bm = D.features(["SH000300"], ["$close"], start_time=report_df.index[0], end_time=report_df.index[-1])
     if _bm is not None and not _bm.empty:
         _bm = _bm.reset_index().sort_values("datetime")
-        _br = _bm["$close"].pct_change().dropna()
+        _bm["date"] = pd.to_datetime(_bm["datetime"]).dt.normalize()
+        _br = _bm.set_index("date")["$close"].pct_change().dropna()
         bench_cum = (1 + _br).cumprod()
 
     print("\n" + "=" * 60)
@@ -585,7 +588,8 @@ def main():
     # ---------- 保存回测绩效摘要 (供每日 predict 邮件展示) ----------
     import json as _json
 
-    _bm_total = float(bm_total) if (isinstance(bm_total, float) and not pd.isna(bm_total)) else None
+    # 注意 np.float64 不是 float 的实例, 不能写 isinstance(x, float) —— 否则基准永远存成 null
+    _bm_total = float(bm_total) if (bm_total is not None and pd.notna(bm_total)) else None
     summary = {
         "generated_at": pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S'),
         "window": {
@@ -632,13 +636,27 @@ def main():
     print(f"\n💾 回测绩效摘要已保存: {TREND_BACKTEST_SUMMARY}")
 
     # 画图
-    fig, ax = plt.subplots(figsize=(10, 5))
-    ax.plot(cum.index, cum.values, label="Trend Strategy", lw=1.5)
+    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(11, 6.5), sharex=True,
+                                  gridspec_kw={"height_ratios": [3, 1]})
+    ax.plot(cum.index, cum.values, label="Trend Strategy", lw=1.5, color="#c0392b")
     if len(bench_cum) > 1:
-        ax.plot(bench_cum.index, bench_cum.values, label="Benchmark (HS300)", lw=1.2, alpha=0.7)
-    ax.set_title("Trend Strategy - Cumulative Return")
-    ax.legend()
+        ax.plot(bench_cum.index, bench_cum.values, label="Benchmark (HS300)",
+                lw=1.2, alpha=0.8, color="#7f8c8d")
+    ax.axhline(1.0, color="#888", lw=0.8, ls="--")
+    ax.set_title(f"Trend Strategy — Cumulative Return  "
+                 f"({report_df.index[0].date()} ~ {report_df.index[-1].date()}, "
+                 f"{total - 1:+.2%} vs HS300 {bm_total:+.2%})", fontsize=11)
+    ax.legend(loc="upper left")
     ax.grid(True, alpha=0.3)
+
+    # 回撤子图: 直接看"最大回撤发生在哪一段", 比只有一个 -15.32% 的数字有用
+    dd = (cum / cum.cummax() - 1) * 100
+    ax2.fill_between(dd.index, dd.values, 0, color="#e74c3c", alpha=0.35)
+    ax2.plot(dd.index, dd.values, color="#c0392b", lw=0.9)
+    ax2.set_ylabel("Drawdown %")
+    ax2.grid(True, alpha=0.3)
+    ax2.set_ylim(dd.min() * 1.15, 2)
+
     # 曲线与摘要放同一目录 (logs/): 原先的 BASE_DIR 在去 sys.path hack 时已删除, 会 NameError
     out_png = TREND_BACKTEST_SUMMARY.parent / "trend_backtest_equity.png"
     out_png.parent.mkdir(parents=True, exist_ok=True)
