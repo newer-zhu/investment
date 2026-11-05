@@ -9,6 +9,8 @@
 ## 一、买入
 
 标的**只从** `data/trend_predictions/trend_picks_*.csv` 取，不自选股。
+csv 最后一列 `actionable` 标记"当日是否真的可买"（`False` 的常见原因：已持仓 / 止损冷却期 / 仓位已满），
+只买 `actionable=True` 的行；邮件里的"明日可买入候选"与这一列同源。
 
 **硬门槛（全部满足才买）**
 

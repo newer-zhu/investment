@@ -82,6 +82,30 @@ $PY -m qlib_project.strategy.position_manager --mode=buy --code SZ002156 --share
 [周一刷新基础池] → 预测，日志在 `investment-qlib/logs/`。需要强制跑（周末/节假日补数据）用
 `FORCE=1 /bin/zsh src/qlib_project/scripts/run_daily_pipeline.sh`。
 
+## 策略规则（回测与实盘同源）
+
+全部参数集中在 `src/qlib_project/constants.py::TREND_RULES`，回测 `backtest_trend`、实盘
+`predict_day`、持仓指导 `position_manager` 三处共用，改一处即三处生效。
+
+| 规则 | 默认值 | 说明 |
+|---|---|---|
+| `topk` / `max_positions` | 3 / 3 | 每日最多买 3 只、同时最多持有 3 只（已持仓不重复推荐，卖出释放仓位） |
+| `hold_days` | 5 | 到期卖出（买入日记 0，第 5 个交易日收盘卖出） |
+| `stop_loss` / `take_profit` | -8% / +10% | 先判到期，再判止损、止盈，均用决策日收盘价 |
+| `trend_exit` | MA10 + 1% 缓冲 + 最短持有 2 日 | 收盘跌破 `MA10×(1-1%)` 视为趋势破坏 |
+| `stop_cooldown_days` | 3 | 止损 / 趋势破坏卖出后 3 个自然日内禁止重买同一只票 |
+| `use_market_filter` | True | 沪深300 收盘 < MA20 → **暂停买入**（仅停新仓，不清仓） |
+| `market_exit` | False | 置 True 时大盘 < MA20 全仓离场（更激进，可与上者叠加） |
+
+实盘里"暂停买入"的落地方式：当天不训练/不预测、不写 `trend_picks_*.csv`，只发一封含持仓操作指导的邮件。
+
+卖出原因决定是否冷却：只有 `止损`/`趋势破坏` 进冷却期，`止盈`/`到期`/`手动` 不冷却。手工卖出可用
+`--reason 止损` 指定，省略时按盈亏与持有天数自动推断：
+
+```bash
+$PY -m qlib_project.strategy.position_manager --mode=sell --code SZ002156 --shares 500 --price 11.20 --date 2026-11-05
+```
+
 ## 已知限制
 
 - `TUSHARE_TOKEN` 相关的 `utils/api.py`、`scripts/dump/*` 需要 `pip install -e ".[data]"` 装 `tushare`；
@@ -92,3 +116,6 @@ $PY -m qlib_project.strategy.position_manager --mode=buy --code SZ002156 --share
 - 数据更新依赖容器 `quirky_joliot` 内 `dolt fetch origin master` 从 dolthub S3 拉增量，
   境内网络偶发失败（日志里表现为 `Get "https://dolthub-chunks-prod.s3..."` 超时，重试 3 次后放弃）。
   失败时 pipeline 只跳过 predict、不动旧数据，需要时可手动重跑或给容器配代理。
+- 价格口径：回测全程用复权价 `$close`（qlib 账户即复权口径，内部自洽）；实盘持仓指导用真实价
+  `$close/$factor`（因为你的成本价是真实现金价）。两者只在持有期内恰好除权时才有差异，
+  最多影响一次止损/止盈触发时点，长期可忽略。

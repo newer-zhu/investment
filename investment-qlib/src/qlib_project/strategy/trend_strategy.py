@@ -11,10 +11,8 @@ from qlib.data.dataset import DatasetH
 from qlib.contrib.model.gbdt import LGBModel
 from qlib.data import D
 
-BASE_DIR = Path(__file__).resolve().parent
-
 from qlib_project.constants import (
-    DATA_PATH, CONFIG_PATH, BASE_POOL,
+    DATA_PATH, CONFIG_PATH, BASE_POOL, TREND_RULES, PROBE_CODES,
     TREND_MODEL_DIR, TREND_SIGNAL_FILE, TREND_PREDICTIONS_DIR,
 )
 from qlib_project.utils.util import load_stock_pool, send_email, load_config_from_ini
@@ -521,16 +519,25 @@ def _send_trend_report_email(pick_date, result, n_candidates, guidance):
 
 
 # ================== 实盘单日预测 ==================
-def predict_day(date_str, stock_pool_path, data_path, hold_days=5, topk=6,
-                use_market_filter=True):
+def predict_day(date_str, stock_pool_path, data_path, hold_days=None, topk=None,
+                use_market_filter=None, min_price=None, vol_ratio_max=None):
     """实盘单日推荐: 与 roll 回测同一逻辑 (当周重训 + 每周重筛池 + 回测同款过滤)。
 
     输出 = backtest_trend 在对应执行日看到的买入候选:
       - 用"目标日期权威信号所在周"的模型(训练数据只到本周之前, 无前视)
       - 股票池 = 基础池 + 本周开始时点 filter_by_trend
       - 过滤 = apply_trend_buy_filter (与回测买入门完全一致)
-      - 大盘<MA20 仅提醒 (不暂停买入, 预测照常发送)
+      - 大盘<MA20 且 use_market_filter=True → **暂停买入**(不出推荐/不写 csv), 与回测一致
+
+    参数默认全部取自 constants.TREND_RULES (单一事实源), 避免回测与实盘参数漂移。
     """
+    hold_days = TREND_RULES["hold_days"] if hold_days is None else hold_days
+    topk = TREND_RULES["topk"] if topk is None else topk
+    use_market_filter = (TREND_RULES["use_market_filter"]
+                         if use_market_filter is None else use_market_filter)
+    min_price = TREND_RULES["min_price"] if min_price is None else min_price
+    vol_ratio_max = TREND_RULES["vol_ratio_max"] if vol_ratio_max is None else vol_ratio_max
+
     _ensure_qlib_init(data_path)
 
     cal = D.calendar(start_time="2021-01-01", end_time="2027-12-31")
@@ -546,12 +553,14 @@ def predict_day(date_str, stock_pool_path, data_path, hold_days=5, topk=6,
         print(f"  📦 候选基础池: {len(base_pool)} 只 (全主板; my_base_pool.txt 缺失 → 仅选股候选)")
 
     # 数据源可能滞后: 回退到最近有特征数据的交易日 (决策基准日 asof)
+    # 探测标的用 constants.PROBE_CODES (与 run_daily_predict 同一组),
+    # 不能用 base_pool[:20] —— 那 20 只恰好停牌/退市时会误判"今日无数据"。
     _recent = [d for d in cal if d <= target][-5:]
     if not _recent:
         _recent = list(cal)[-5:]
     asof_date = None
     for _day in reversed(_recent):
-        _probe = D.features(base_pool[:20], ["$close"], start_time=_day, end_time=_day)
+        _probe = D.features(PROBE_CODES, ["$close"], start_time=_day, end_time=_day)
         if _probe is not None and not _probe.empty:
             asof_date = _day
             if _day != target:
@@ -562,23 +571,35 @@ def predict_day(date_str, stock_pool_path, data_path, hold_days=5, topk=6,
         return None
     print(f"\n📈 趋势预测, 决策基准日: {pd.Timestamp(asof_date).date()}")
 
-    # 大盘 MA20 状态 (仅提醒, 不再暂停买入/清仓, 预测照常发送)
+    # 大盘 MA20 状态 (与回测同一判定: asof 收盘 vs MA20)。
+    # 无论风控开关是否打开都要取: 邮件/持仓指导需要真实显示大盘位置, 否则关掉风控后会误报"健康"。
     market_ok = True
-    if use_market_filter:
-        try:
-            mkt = D.features(["SH000300"], ["$close", "Mean($close, 20)"],
-                             start_time=asof_date, end_time=asof_date)
-            if mkt is not None and not mkt.empty:
-                row = mkt.iloc[0]
-                market_ok = bool(row["$close"] >= row["Mean($close, 20)"])
-                if not market_ok:
-                    print(f"⚠️ 大盘在 MA20 下方 ({pd.Timestamp(asof_date).date()}) — 仅提醒, 照常推荐")
-        except Exception as e:
-            print(f"⚠️ 获取大盘数据失败: {e}")
+    try:
+        mkt = D.features(["SH000300"], ["$close", "Mean($close, 20)"],
+                         start_time=asof_date, end_time=asof_date)
+        if mkt is not None and not mkt.empty:
+            row = mkt.iloc[0]
+            market_ok = bool(row["$close"] >= row["Mean($close, 20)"])
+    except Exception as e:
+        print(f"⚠️ 获取大盘数据失败 (按风控失效处理, 照常出信号): {e}")
 
     # 仓位管理: 生成持仓操作指导 (含大盘状态提醒)
     from qlib_project.strategy.position_manager import build_daily_guidance
-    guidance = build_daily_guidance(asof_date=asof_date, market_ok=market_ok, buy_result=None)
+
+    pick_date = pd.Timestamp(asof_date).strftime('%Y-%m-%d')
+
+    # ⛔ 大盘风控闸门: 与回测 backtest_trend 完全一致 —— 大盘<MA20 暂停买入(不清仓)。
+    # 闸门关闭时不再训练/预测(省时), 只发操作指导邮件, 且不写 trend_picks csv
+    # (csv 是"推荐记录", 暂停日不应留下可执行的买入信号)。
+    if use_market_filter and not market_ok:
+        guidance = build_daily_guidance(
+            asof_date=asof_date, market_ok=False, buy_result=None, buy_paused=True)
+        print(f"\n⛔ 大盘在 MA20 下方 ({pick_date}) → 暂停买入 (与回测风控口径一致, 今日不出推荐)")
+        _send_trend_report_email(pick_date, None, 0, guidance)
+        return None
+
+    guidance = build_daily_guidance(asof_date=asof_date, market_ok=market_ok,
+                                    buy_result=None, buy_paused=False)
 
     # 定位"权威信号"所在周 (与 roll 一致):
     # roll 的周测试段为 [周一, 下周一], 周一那天的信号由"上一周模型"产出(dedup keep='first'),
@@ -613,29 +634,33 @@ def predict_day(date_str, stock_pool_path, data_path, hold_days=5, topk=6,
     day_scores.index = sig_day.index.get_level_values("instrument")
 
     result, n_candidates = apply_trend_buy_filter(
-        day_scores, asof_date=asof_date, topk=topk)
+        day_scores, asof_date=asof_date, topk=topk,
+        min_price=min_price, vol_ratio_max=vol_ratio_max)
     if result.empty:
         print("❌ 过滤后无候选 (当日无符合条件的趋势股), 仅发送操作指导")
-        pick_date = pd.Timestamp(asof_date).strftime('%Y-%m-%d')
         _send_trend_report_email(pick_date, None, n_candidates, guidance)
         return None
 
     result = result.copy()
     result.index = result.index.astype(str).str.upper().str.strip()
     result = result.sort_values("score", ascending=False).head(topk)
-    pick_date = pd.Timestamp(asof_date).strftime('%Y-%m-%d')
 
     print(f"\n✅ 趋势推荐 Top{len(result)} ({pick_date}):")
     print(result[['score', 'bias_5d', 'bias_20d', 'vol_ratio']].to_string())
 
-    # 保存
+    # 重建操作指导 (带上今日买入候选 + 大盘状态) —— 先算"可执行清单", 再落盘 csv
+    guidance = build_daily_guidance(asof_date=asof_date, market_ok=market_ok,
+                                    buy_result=result, buy_paused=False)
+    actionable = {str(c).upper() for c in (guidance.get("buy_codes") or [])}
+
+    # 保存: actionable=False 的原因可能是"已持仓 / 止损冷却期 / 仓位已满",
+    # 具体见邮件"明日可买入候选"; 用列标记避免照着 csv 重复买入同一只票。
     TREND_PREDICTIONS_DIR.mkdir(parents=True, exist_ok=True)
     out_csv = TREND_PREDICTIONS_DIR / f"trend_picks_{pick_date}.csv"
-    result[['score', 'bias_5d', 'bias_20d', 'vol_ratio']].to_csv(out_csv)
-    print(f"\n💾 已保存至: {out_csv}")
-
-    # 重建操作指导 (带上今日买入候选 + 大盘状态)
-    guidance = build_daily_guidance(asof_date=asof_date, market_ok=market_ok, buy_result=result)
+    _out = result[['score', 'bias_5d', 'bias_20d', 'vol_ratio']].copy()
+    _out["actionable"] = [str(i).upper() in actionable for i in _out.index]
+    _out.to_csv(out_csv)
+    print(f"\n💾 已保存至: {out_csv} (可执行 {int(_out['actionable'].sum())}/{len(_out)} 只)")
 
     # 发送邮件报告 (含明日操作指导)
     _send_trend_report_email(pick_date, result, n_candidates, guidance)
@@ -648,11 +673,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", type=str, choices=["roll", "predict"], default="predict")
     parser.add_argument("--date", type=str, default=pd.Timestamp.now().strftime('%Y-%m-%d'))
-    parser.add_argument("--test_start", type=str, default="2026-02-01")
-    parser.add_argument("--test_end", type=str, default="2026-09-20")
-    parser.add_argument("--hold_days", type=int, default=5)
-    parser.add_argument("--topk", type=int, default=6)
-    parser.add_argument("--market-filter", type=int, default=1, help="大盘MA20风控(1开0关, 与回测一致)")
+    parser.add_argument("--test_start", type=str, default="2026-01-01")
+    parser.add_argument("--test_end", type=str, default="2026-10-30")
+    parser.add_argument("--hold_days", type=int, default=TREND_RULES["hold_days"])
+    parser.add_argument("--topk", type=int, default=TREND_RULES["topk"])
+    parser.add_argument("--market-filter", type=int, default=int(TREND_RULES["use_market_filter"]),
+                        help="大盘MA20风控(1开0关, 与回测一致)")
     args = parser.parse_args()
 
     if args.mode == "roll":

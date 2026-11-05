@@ -13,11 +13,8 @@
 """
 import json
 import argparse
-from pathlib import Path
 import pandas as pd
 import numpy as np
-
-BASE_DIR = Path(__file__).resolve().parent
 
 from qlib_project.constants import TREND_POSITIONS_FILE, TREND_RULES
 from qlib_project.strategy.trend_strategy import _ensure_qlib_init, _features_single_day
@@ -27,19 +24,32 @@ from qlib.data import D
 # ============================================================
 # 持仓状态 (JSON)
 # ============================================================
-def load_holdings():
-    """返回持仓列表 [{code, entry_date, entry_price, shares}, ...]。"""
+def _load_state():
+    """读取状态文件: {"holdings": [...], "closed": [...]}。损坏时返回空状态。"""
     if TREND_POSITIONS_FILE.exists():
         try:
-            return json.loads(TREND_POSITIONS_FILE.read_text(encoding='utf-8')).get("holdings", [])
+            return json.loads(TREND_POSITIONS_FILE.read_text(encoding='utf-8')) or {}
         except Exception:
-            return []
-    return []
+            return {}
+    return {}
 
 
-def save_holdings(holdings, date_str):
+def load_holdings():
+    """返回持仓列表 [{code, entry_date, entry_price, shares}, ...]。"""
+    return _load_state().get("holdings", [])
+
+
+def load_closed():
+    """返回已平仓记录 [{code, exit_date, exit_price, reason}, ...] (用于止损冷却期)。"""
+    return _load_state().get("closed", [])
+
+
+def save_holdings(holdings, date_str, closed=None):
+    """写回状态。closed 为 None 时保留原有平仓记录。"""
     TREND_POSITIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"updated_at": date_str, "holdings": holdings}
+    if closed is None:
+        closed = _load_state().get("closed", [])
+    payload = {"updated_at": date_str, "holdings": holdings, "closed": closed}
     TREND_POSITIONS_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
 
 
@@ -61,34 +71,124 @@ def add_holding(code, shares, price, date_str):
     return h
 
 
-def sell_holding(code, shares, price, date_str):
-    """记录一笔卖出 (shares 减到 0 则移除持仓)。"""
+def sell_holding(code, shares, price, date_str, reason=None):
+    """记录一笔卖出 (shares 减到 0 则移除持仓)。
+
+    reason 决定是否进入"止损冷却期"(与回测一致: 仅 止损/趋势破坏 触发 3 日内禁买)。
+    未传时按盈亏/持有天数自动推断, 避免用户漏填导致冷却失效。
+    """
     holdings = load_holdings()
     code = code.upper()
     for h in holdings:
         if h["code"] == code:
+            if reason is None:
+                reason = _infer_exit_reason(h, price, date_str)
             h["shares"] -= shares
+            closed = load_closed()
             if h["shares"] <= 0:
                 out = dict(h)
                 holdings.remove(h)
+                closed.append({
+                    "code": code,
+                    "entry_date": h.get("entry_date"),
+                    "entry_price": h.get("entry_price"),
+                    "exit_date": date_str,
+                    "exit_price": float(price),
+                    "reason": reason,
+                })
+                closed = closed[-300:]          # 只留最近 300 条, 防文件膨胀
             else:
                 out = dict(h)
-            save_holdings(holdings, date_str)
+            save_holdings(holdings, date_str, closed)
             return out
     return None
+
+
+def _infer_exit_reason(h, price, date_str, rules=None):
+    """按回测口径推断卖出原因: 止损 / 止盈 / 到期 / 手动。"""
+    rules = rules or TREND_RULES
+    entry = float(h.get("entry_price") or 0)
+    pnl = (float(price) / entry - 1) if entry else 0.0
+    if pnl <= rules["stop_loss"]:
+        return "止损"
+    if pnl >= rules["take_profit"]:
+        return "止盈"
+    try:
+        held = _held_days_safe(h.get("entry_date"), pd.Timestamp(date_str))
+        if held >= rules["hold_days"]:
+            return "到期"
+    except Exception:
+        pass
+    return "手动"
 
 
 # ============================================================
 # 每日操作指导
 # ============================================================
 def _market_status(asof_date):
-    """返回 (market_ok, hs300_close, hs300_ma20); 取不到大盘数据时视为健康。"""
-    mkt = D.features(["SH000300"], ["$close", "Mean($close, 20)"],
-                     start_time=asof_date, end_time=asof_date)
-    if mkt is None or mkt.empty:
+    """返回 (market_ok, hs300_close, hs300_ma20); 取不到大盘数据时视为健康 (fail-open)。
+
+    注意 fail-open 只影响"是否暂停买入", 不会误清仓 (market_exit 关闭时)。
+    """
+    try:
+        mkt = D.features(["SH000300"], ["$close", "Mean($close, 20)"],
+                         start_time=asof_date, end_time=asof_date)
+        if mkt is None or mkt.empty:
+            return True, None, None
+        row = mkt.iloc[0]
+        close, ma20 = float(row["$close"]), float(row["Mean($close, 20)"])
+        if not np.isfinite(close) or not np.isfinite(ma20):
+            return True, None, None
+        return bool(close >= ma20), close, ma20
+    except Exception as e:                      # 数据缺失/qlib 未初始化: 不因大盘探测失败而中断指导生成
+        print(f"⚠️ 获取大盘数据失败 (按健康处理): {e}")
         return True, None, None
-    row = mkt.iloc[0]
-    return bool(row["$close"] >= row["Mean($close, 20)"]), float(row["$close"]), float(row["Mean($close, 20)"])
+
+
+def _held_days(entry_date, asof_ts, cal=None):
+    """持有天数 (与回测 holding_days 同口径: 买入日不计入, 次交易日为第 1 天)。
+
+    回测在 step T 用 asof=T-1 数据决策, 买入成交在 step D 收盘、到 step D+1 才记账 +1
+    → 同一 asof 下回测 days = index(X)-index(D)+1。本指导在下一交易日 M=X+1 执行, 届时
+    M 当天持有天数 = index(M)-index(D), 第 5 个交易日 close(D+5) 到期卖出。
+    用 side='right'-1 取 "<= 该日的最近交易日", 日期越界/数据滞后时不会多算一天。
+    """
+    cal = D.calendar() if cal is None else cal
+    entry_ts = pd.Timestamp(entry_date) if entry_date else pd.NaT
+    if pd.isna(entry_ts):
+        # entry_date 缺失/非法: 视为刚买入, 不让"到期"误触发卖出 (止损/止盈仍生效)
+        return 0, -1, int(np.searchsorted(cal, pd.Timestamp(asof_ts), side='right')) - 1
+    idx_entry = int(np.searchsorted(cal, entry_ts, side='right')) - 1
+    idx_asof = int(np.searchsorted(cal, pd.Timestamp(asof_ts), side='right')) - 1
+    return max(idx_asof - idx_entry + 1, 0), idx_entry, idx_asof
+
+
+def _held_days_safe(entry_date, asof_ts, cal=None):
+    """_held_days 的容错版: qlib 未初始化时用工作日近似 (仅用于 CLI 推断卖出原因)。"""
+    try:
+        return _held_days(entry_date, asof_ts, cal)[0]
+    except Exception:
+        try:
+            n = int(np.busday_count(pd.Timestamp(entry_date).date(),
+                                    pd.Timestamp(asof_ts).date()))
+            return max(n, 0)
+        except Exception:
+            return 0
+
+
+def _cooldown_blocked(asof_ts, rules, closed=None):
+    """止损/趋势破坏卖出后 stop_cooldown_days 内禁止重买 (与回测 STOP_COOLDOWN_DAYS 同口径)。"""
+    days = rules.get("stop_cooldown_days", 3)
+    blocked = set()
+    for c in (closed if closed is not None else load_closed()):
+        if c.get("reason") not in ("止损", "趋势破坏"):
+            continue
+        try:
+            if (pd.Timestamp(asof_ts) - pd.Timestamp(c["exit_date"])).days <= days:
+                blocked.add(str(c["code"]).upper())
+        except Exception:
+            continue
+    return blocked
 
 
 def _decide_hold_action(h, price, pnl, held_days, market_ok, feats, rules):
@@ -108,9 +208,10 @@ def _decide_hold_action(h, price, pnl, held_days, market_ok, feats, rules):
     # 5) 趋势破坏: 收盘 < MA{ma}×(1-缓冲), 需持有 >= trend_break_min_hold
     code = h["code"]
     ma = rules["trend_exit_ma"]
-    if rules.get("trend_exit") and held_days >= rules.get("trend_break_min_hold", 2) \
-            and code in feats.index:
-        bias = feats.loc[code, f"bias_{ma}d"]
+    bias_col = f"bias_{ma}d"
+    has_bias = (bias_col in feats.columns) and (code in feats.index)
+    if rules.get("trend_exit") and held_days >= rules.get("trend_break_min_hold", 2) and has_bias:
+        bias = feats.loc[code, bias_col]
         if pd.notna(bias) and bias < -rules["trend_exit_buffer"]:
             ma_now = float(feats.loc[code, "price"]) / (1 + bias)      # 反推当前 MA
             return "卖出", f"趋势破坏(跌破MA{ma})", round(ma_now * (1 - rules["trend_exit_buffer"]), 3)
@@ -119,8 +220,8 @@ def _decide_hold_action(h, price, pnl, held_days, market_ok, feats, rules):
         "止损价": round(float(h["entry_price"]) * (1 + rules["stop_loss"]), 3),
         "止盈价": round(float(h["entry_price"]) * (1 + rules["take_profit"]), 3),
     }
-    if code in feats.index:
-        bias = feats.loc[code, f"bias_{ma}d"]
+    if has_bias:
+        bias = feats.loc[code, bias_col]
         if pd.notna(bias):
             ma_now = float(feats.loc[code, "price"]) / (1 + bias)
             triggers[f"趋势线MA{ma}(≈)"] = round(ma_now * (1 - rules["trend_exit_buffer"]), 3)
@@ -128,12 +229,15 @@ def _decide_hold_action(h, price, pnl, held_days, market_ok, feats, rules):
     return "持有", None, trigger
 
 
-def build_daily_guidance(asof_date, market_ok=None, buy_result=None, rules=None):
+def build_daily_guidance(asof_date, market_ok=None, buy_result=None, rules=None,
+                         buy_paused=None):
     """生成明日操作指导 (与回测规则一致)。
 
     asof_date: 决策基准日 (用该日收盘价判断)。
     market_ok: 大盘是否在 MA20 上方; None 则内部探测。
     buy_result: 今日买入候选 (predict_day 的 apply_trend_buy_filter 结果, 可为 None)。
+    buy_paused: 大盘风控闸门是否关闭 (关闭时不出买入候选, 只保留持仓指导)。
+                None 时按 rules["use_market_filter"] 自动判定, 与回测口径一致。
     """
     rules = rules or TREND_RULES
     _ensure_qlib_init()
@@ -144,6 +248,10 @@ def build_daily_guidance(asof_date, market_ok=None, buy_result=None, rules=None)
         market_ok, mkt_close, mkt_ma20 = _market_status(asof_ts)
     else:
         mkt_close, mkt_ma20 = None, None
+
+    # 闸门状态: 未显式指定时按规则自动判定 (回测 use_market_filter=True 且大盘<MA20 → 暂停买入)
+    if buy_paused is None:
+        buy_paused = bool(rules.get("use_market_filter")) and not market_ok
 
     holdings = load_holdings()
     actions = []
@@ -166,14 +274,8 @@ def build_daily_guidance(asof_date, market_ok=None, buy_result=None, rules=None)
                 price = float(feats.loc[code, "price"])
             entry = float(h["entry_price"])
             pnl = (price / entry - 1) if price else None
-            # 持有天数: 严格对齐回测 holding_days 口径(买入日不计入, 次交易日为第 1 天)。
-            # 回测在 step T 用 asof=T-1 的数据决策, 且买入成交在 step D 收盘、到 step D+1 才记账 +1
-            # → 故同一 asof 下回测 days = index(X)-index(D)+1。本指导在下一交易日 M=X+1 执行, 届时
-            # M 当天的持有天数 = index(M)-index(D)(买入日=0), 第 5 个交易日 close(D+5) 到期卖出。
-            # 用 side='right'-1 取 "<= 该日的最近交易日", 日期越界/数据滞后时不会多算一天。
-            idx_entry = int(np.searchsorted(cal, pd.Timestamp(h["entry_date"]), side='right')) - 1
-            idx_asof = int(np.searchsorted(cal, asof_ts, side='right')) - 1
-            held_days = max(idx_asof - idx_entry + 1, 0)
+            # 持有天数: 严格对齐回测 holding_days 口径 (买入日不计入), 见 _held_days 说明
+            held_days, _, _ = _held_days(h["entry_date"], asof_ts, cal)
 
             action, reason, trigger = _decide_hold_action(
                 h, price, pnl, held_days, market_ok, feats, rules)
@@ -193,15 +295,37 @@ def build_daily_guidance(asof_date, market_ok=None, buy_result=None, rules=None)
 
     buy_codes = []
     if buy_result is not None and not buy_result.empty:
-        buy_codes = [str(c) for c in buy_result.index]
+        buy_codes = [str(c).upper() for c in buy_result.index]
+
+    # 止损冷却: 与回测一致 —— 止损/趋势破坏卖出后 N 日内禁止重买同一只票
+    blocked = _cooldown_blocked(asof_ts, rules)
+    cooldown_blocked = [c for c in buy_codes if c in blocked]
+    buy_codes = [c for c in buy_codes if c not in blocked]
+
+    # 已持仓的票不再重复推荐 (回测中 slots_left 会先扣掉持仓)
+    held_codes = {h["code"].upper() for h in holdings}
+    buy_codes = [c for c in buy_codes if c not in held_codes]
+
+    # 仓位上限: 与回测 slots_left 一致 (明日要卖出的持仓会释放仓位)
+    active = len([a for a in actions if a["action"] != "卖出"])
+    slots_left = max(int(rules["max_positions"]) - active, 0)
+    buy_codes = buy_codes[:slots_left]
+
+    if buy_paused:
+        buy_codes = []
+        slots_left = 0
 
     return {
         "asof_date": asof_ts.strftime('%Y-%m-%d'),
         "market_ok": market_ok,
+        "buy_paused": bool(buy_paused),
         "market_close": mkt_close,
         "market_ma20": mkt_ma20,
         "holdings": actions,
         "buy_codes": buy_codes,
+        "slots_left": slots_left,
+        "cooldown_blocked": cooldown_blocked,
+        "cooldown_days": rules.get("stop_cooldown_days", 3),
         "max_positions": rules["max_positions"],
         "hold_days": rules["hold_days"],
         "stop_loss": rules["stop_loss"],
@@ -219,6 +343,9 @@ def main():
     parser.add_argument("--code", type=str)
     parser.add_argument("--shares", type=int)
     parser.add_argument("--price", type=float)
+    parser.add_argument("--reason", type=str, default=None,
+                        choices=["止损", "止盈", "趋势破坏", "到期", "市场风控", "手动"],
+                        help="卖出原因; 省略则按盈亏/持有天数自动推断 (止损/趋势破坏会进入冷却期)")
     args = parser.parse_args()
 
     if args.mode == "reset":
@@ -234,16 +361,25 @@ def main():
     if args.mode == "sell":
         if not (args.code and args.shares and args.price):
             print("sell 需要 --code --shares --price"); return
-        out = sell_holding(args.code, args.shares, args.price, args.date)
-        print(f"已卖出 {args.code.upper()} {args.shares}股 @{args.price}" if out else f"未找到持仓 {args.code}")
+        out = sell_holding(args.code, args.shares, args.price, args.date, reason=args.reason)
+        if out:
+            print(f"已卖出 {args.code.upper()} {args.shares}股 @{args.price}"
+                  + (f" ({args.reason})" if args.reason else ""))
+        else:
+            print(f"未找到持仓 {args.code}")
         return
 
     # status
     g = build_daily_guidance(args.date)
     print(f"决策基准日: {g['asof_date']}")
-    mkt = "🟢 健康" if g["market_ok"] else "🔴 风险 (提醒: 大盘在 MA20 下方)"
+    mkt = "🟢 健康" if g["market_ok"] else "🔴 风险 (大盘在 MA20 下方)"
     mkt_v = f"HS300={g['market_close']} MA20={g['market_ma20']}" if g["market_close"] is not None else ""
     print(f"大盘: {mkt}  {mkt_v}")
+    if g.get("buy_paused"):
+        print("闸门: ⛔ 暂停买入 (与回测 use_market_filter 口径一致, 已有持仓按规则管理)")
+    if g.get("cooldown_blocked"):
+        print(f"冷却: {', '.join(g['cooldown_blocked'])} "
+              f"(止损/趋势破坏后 {g.get('cooldown_days')} 日内禁止重买)")
     print(f"持仓 {len(g['holdings'])} 只:")
     for a in g["holdings"]:
         pnl_s = f"{a['pnl']:+.2%}" if a["pnl"] is not None else "N/A"

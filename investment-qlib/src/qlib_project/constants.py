@@ -53,9 +53,13 @@ TREND_RULES = {
     "trend_exit_ma": 10,
     "trend_exit_buffer": 0.01,
     "trend_break_min_hold": 2,
-    # MA20 风控已关闭(仅提醒, 不暂停买入/清仓)
+    # --- 大盘 MA20 风控 (回测 backtest_trend 与实盘 predict_day 共用, 必须一致) ---
+    # use_market_filter=True: 大盘收盘 < MA20 时"暂停买入"(已有持仓按各自规则继续持有)
+    # market_exit=True:       大盘收盘 < MA20 时"全仓离场"(更激进, 与上者可叠加)
     "use_market_filter": True,
     "market_exit": False,
+    # 止损/趋势破坏卖出后, 多少自然日内禁止重买同一只票 (防 whipsaw, 回测与实盘共用)
+    "stop_cooldown_days": 3,
     "signal_max_age": 10,
     "min_price": 1.0,
     "vol_ratio_max": 1.5,
@@ -63,6 +67,10 @@ TREND_RULES = {
 
 # ================== 持仓状态 (position_manager 记录实盘持仓) ==================
 TREND_POSITIONS_FILE = PROJECT_ROOT / "data" / "positions" / "trend_positions.json"
+
+# ================== 行情数据新鲜度探测 ==================
+# 用几只高流动性标的判断"某交易日行情是否已入库"; 实盘预测与流水线共用同一组, 避免两边判断不一致。
+PROBE_CODES = ["SH600000", "SZ000001", "SH601318", "SZ000858", "SH600036"]
 
 # ================== API Token ==================
 # 不再硬编码: 取 环境变量 TUSHARE_TOKEN / investment-qlib/.env / config.ini[secrets]

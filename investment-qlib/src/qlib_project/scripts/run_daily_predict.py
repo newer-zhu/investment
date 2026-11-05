@@ -1,11 +1,12 @@
-"""每日自动趋势预测入口 (由 cron 在交易日 20:00 调用)。
+"""每日自动趋势预测入口 (launchd 在交易日 22:00 调用)。
 
 流程:
   1. 取 <= 今天的最近一个"实际有行情数据"的交易日 (用几只流动性好的标的探测, 防数据滞后)。
   2. 与上次已处理日期 (state 文件) 比较, 相同则跳过 → 周末/节假日/数据未更新时不会重复发邮件。
   3. 有新交易日则调 trend_strategy.predict_day, 生成推荐并保存/推后端/发邮件。
+     参数 (topk/hold_days/风控开关) 全部取自 constants.TREND_RULES, 与回测同一口径。
 
-依赖: 数据更新任务需在 20:00 前把当日行情写入 qlib bin, 否则会因"今日无数据"而跳过。
+依赖: 数据更新任务需在触发前把当日行情写入 qlib bin, 否则会因"今日无数据"而跳过。
 用法:
   python run_daily_predict.py            # 正常执行
   python run_daily_predict.py --dry-run  # 只打印将执行的动作, 不真正跑 predict
@@ -15,7 +16,7 @@ import pandas as pd
 
 import qlib
 from qlib.data import D
-from qlib_project.constants import DATA_PATH, BASE_POOL, PROJECT_ROOT
+from qlib_project.constants import DATA_PATH, BASE_POOL, PROJECT_ROOT, PROBE_CODES
 from qlib_project.strategy.trend_strategy import predict_day, _ensure_qlib_init
 
 LOG_DIR = PROJECT_ROOT / "logs"                       # investment-qlib/logs
@@ -23,7 +24,7 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 STATE_FILE = LOG_DIR / ".daily_predict_last.txt"
 
 # 用于探测"当日行情是否已入库"的流动性标的 (任一有收盘价即视为当日有数据)
-_PROBE_CODES = ["SH600000", "SZ000001", "SH601318", "SZ000858", "SH600036"]
+_PROBE_CODES = PROBE_CODES
 
 
 def latest_day_with_data(cal, target, max_back=5):
@@ -61,13 +62,11 @@ def main():
     print(f"  ✅ 新交易日: {latest.date()}, 开始 predict", flush=True)
     if args.dry_run:
         print("  [dry-run] 将调用: predict_day("
-              f"{latest.strftime('%Y-%m-%d')}, BASE_POOL, DATA_PATH, hold_days=5, topk=6)", flush=True)
+              f"{latest.strftime('%Y-%m-%d')}, BASE_POOL, DATA_PATH)  # 参数取自 TREND_RULES", flush=True)
         return
 
-    result = predict_day(
-        latest.strftime('%Y-%m-%d'), BASE_POOL, DATA_PATH,
-        hold_days=5, topk=6, use_market_filter=True,
-    )
+    # 不传 topk/hold_days/风控开关 → predict_day 内部统一取 TREND_RULES (与回测同源)
+    result = predict_day(latest.strftime('%Y-%m-%d'), BASE_POOL, DATA_PATH)
     STATE_FILE.write_text(latest.strftime('%Y-%m-%d'))
     if result is None or result.empty:
         print("  本次无推荐 (大盘风控暂停买入 或 过滤后无候选)", flush=True)

@@ -35,42 +35,13 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from qlib_project.constants import DATA_PATH, TREND_SIGNAL_FILE, TREND_RULES
+from qlib_project.constants import DATA_PATH, TREND_SIGNAL_FILE, TREND_RULES, TREND_BACKTEST_SUMMARY
 
-# 与趋势实盘 (trend_strategy.predict_day) 共用同一买入过滤, 保证回测与实盘一致
-from qlib_project.strategy.trend_strategy import apply_trend_buy_filter
-
-
-# ============================================================
-# 工具函数
-# ============================================================
-def _limit_up_threshold(code: str) -> float:
-    """按板块返回涨停涨幅阈值(留少量舍入余量)"""
-    c = code.upper()
-    if c.startswith(("SZ300", "SZ301", "SH688", "SH689")):   # 创业板/科创板 20%
-        return 0.198
-    if c.startswith(("BJ4", "BJ8", "BJ9")):                  # 北交所 30%
-        return 0.298
-    return 0.098                                             # 主板 10%
-
-
-def _features_single_day(codes, fields, trade_date, names):
-    """
-    安全地取单日行情: 处理 D.features 的 MultiIndex (instrument, datetime),
-    返回以 instrument 为索引、列名为 names 的 DataFrame。
-    """
-    if not codes:
-        return pd.DataFrame(columns=names)
-    df = D.features(codes, fields, start_time=trade_date, end_time=trade_date)
-    if df is None or df.empty:
-        return pd.DataFrame(columns=names)
-    df = df.reset_index()
-    df["instrument"] = df["instrument"].astype(str).str.upper()
-    # 按 fields 传入顺序重命名 (不能按 columns.difference 的排序结果, 会错位)
-    field_cols = list(df.columns)[2:len(names) + 2]
-    df = df.rename(columns=dict(zip(field_cols, names)))
-    out = df.set_index("instrument")[names]
-    return out
+# 与趋势实盘 (trend_strategy.predict_day) 共用同一套买入过滤与行情读取, 保证回测与实盘一致。
+# _limit_up_threshold / _features_single_day 曾在本文件各写一份, 已统一到实盘侧单一来源。
+from qlib_project.strategy.trend_strategy import (
+    apply_trend_buy_filter, _features_single_day,
+)
 
 
 # ============================================================
@@ -89,7 +60,8 @@ class TrendBacktestStrategy(BaseStrategy):
 
     # 止损/趋势破坏卖出后的冷却期(自然日, 约 2 个交易日)。
     # 防止同一只票止损卖出后隔天又被旧信号买回 → 反复止损(whipsaw)。
-    STOP_COOLDOWN_DAYS = 3
+    # 与实盘 position_manager 共用 constants.TREND_RULES["stop_cooldown_days"]
+    STOP_COOLDOWN_DAYS = TREND_RULES.get("stop_cooldown_days", 3)
 
     def __init__(self, signal, topk=2, max_positions=3, hold_days=5,
                  stop_loss=-0.08, take_profit=0.10, trend_exit=True,
@@ -117,10 +89,18 @@ class TrendBacktestStrategy(BaseStrategy):
         self.entry_prices: dict = {}     # stock -> 实际成交价
         self.last_update_date = None
         self._market_ok = True
+        # 大盘风控的"上次计算日", 必须与 last_update_date 解耦:
+        # 原先复用 last_update_date 判断, 但它在步骤2已经被置为当日值 → 判断恒为 False,
+        # 导致 _market_ok 永远停在初始值 True, "暂停买入/市场风控离场"两个开关从未生效。
+        self._market_date = None
 
         # 交易日志 (用于胜率统计)
         self.trades = []                 # list[dict]
-        self.trade_open: dict = {}       # stock -> 开仓记录(成本/日期)
+        self.trade_open: dict = {}       # stock -> 开仓记录(成本/成交日)
+        # 委托台账: 决策日登记, 成交日(下一 step)按真实成交价入账。
+        # 不能在决策时就记账 —— 跌停拒单(deal_amount=0)会留下"幻影平仓", 且真实成交价未知。
+        self.pending_buy_date: dict = {}     # stock -> 委托日(= 该委托的成交日, 收盘成交)
+        self.pending_sell: dict = {}         # stock -> {"reason":..., "date":...}
         # 止损冷却: stock -> 最近一次"止损/趋势破坏"卖出的日期 (止盈/到期不记)
         self.stop_cooldown_until: dict = {}
         # 缓存交易日历, 用于计算"决策基准日"(上一交易日, 收盘后才出信号/决策)
@@ -165,14 +145,33 @@ class TrendBacktestStrategy(BaseStrategy):
                 if order.direction == OrderDir.BUY:
                     self.holding_days[stock_id] = 0
                     self.entry_prices[stock_id] = trade_price
+                    # 成交日 = 该委托的决策日 (本回测 deal_price="close", 当日收盘成交)
+                    fill_date = self.pending_buy_date.pop(stock_id, trade_date_str)
                     if stock_id not in self.trade_open:
-                        self.trade_open[stock_id] = {
-                            "date": trade_date_str,
-                            "price": trade_price,
-                        }
+                        self.trade_open[stock_id] = {"date": fill_date, "price": trade_price}
                 elif order.direction == OrderDir.SELL:
+                    # 部分成交(极端情况): 不清簿记、不记平仓, 下一日继续卖剩余部分
+                    ordered = getattr(order, "amount", 0) or 0
+                    if ordered > 0 and deal + 1e-5 < ordered:
+                        continue
                     self.holding_days.pop(stock_id, None)
                     self.entry_prices.pop(stock_id, None)
+                    pend = self.pending_sell.pop(stock_id, {})
+                    # 只有成交才平仓记账: 拒单则保留 trade_open, 下一日会重新下卖单
+                    if stock_id in self.trade_open:
+                        opened = self.trade_open.pop(stock_id)
+                        entry_px = float(opened["price"]) or float("nan")
+                        _ok_entry = bool(entry_px) and np.isfinite(entry_px)
+                        self.trades.append({
+                            "code": stock_id,
+                            "buy_date": opened["date"],
+                            "sell_date": pend.get("date", trade_date_str),
+                            "buy_price": entry_px,
+                            # 用真实成交价, 而不是决策日的收盘价估算
+                            "sell_price": float(trade_price),
+                            "pnl": (float(trade_price) / entry_px - 1) if _ok_entry else 0.0,
+                            "reason": pend.get("reason", "?"),
+                        })
 
         current_holdings = self.get_current_holdings()
 
@@ -200,12 +199,20 @@ class TrendBacktestStrategy(BaseStrategy):
         )
 
         # 大盘 MA20 风控 (每日一次): 供"暂停买入"与"市场风控离场"共用
-        if (self.use_market_filter or self.market_exit) and self.last_update_date != trade_date_str:
+        # 注意用独立的 _market_date 判断(不能用 last_update_date, 它在步骤2已等于当日)
+        if (self.use_market_filter or self.market_exit) and self._market_date != trade_date_str:
             mkt = D.features(["SH000300"], ["$close", "Mean($close, 20)"],
                              start_time=asof_date, end_time=asof_date)
             if mkt is not None and not mkt.empty:
                 row = mkt.iloc[0]
-                self._market_ok = row["$close"] >= row["Mean($close, 20)"]
+                prev_ok = self._market_ok
+                self._market_ok = bool(row["$close"] >= row["Mean($close, 20)"])
+                if prev_ok and not self._market_ok:
+                    print(f"[{trade_date_str}] ⚠️ 大盘跌破 MA20 (asof {asof_str}) "
+                          f"→ 暂停买入")
+                elif not prev_ok and self._market_ok:
+                    print(f"[{trade_date_str}] ✅ 大盘重回 MA20 (asof {asof_str}) → 恢复买入")
+                self._market_date = trade_date_str
 
         # 市场风险离场: 大盘<MA20 时全仓卖出 (避免7月式 beta 回撤; 决策只用 asof 收盘, 无前视)
         if self.market_exit and not self._market_ok and current_holdings:
@@ -220,18 +227,8 @@ class TrendBacktestStrategy(BaseStrategy):
                 order_list.append(
                     OrderHelper.create(code=stock, amount=amount, direction=OrderDir.SELL)
                 )
-                if stock in self.trade_open:
-                    self.trades.append({
-                        "code": stock,
-                        "buy_date": self.trade_open[stock]["date"],
-                        "sell_date": trade_date_str,
-                        "buy_price": self.trade_open[stock]["price"],
-                        "sell_price": price,
-                        "pnl": pnl,
-                        "reason": "市场风控",
-                    })
-                    del self.trade_open[stock]
-                print(f"[{trade_date_str}] 🔴 卖出(市场风控): {stock} 盈亏={pnl:+.2%}")
+                self.pending_sell[stock] = {"reason": "市场风控", "date": trade_date_str}
+                print(f"[{trade_date_str}] 🔴 委托卖出(市场风控): {stock} 盈亏≈{pnl:+.2%}")
             return TradeDecisionWO(order_list, self)
 
         stocks_to_sell = set()
@@ -263,23 +260,12 @@ class TrendBacktestStrategy(BaseStrategy):
                 order_list.append(
                     OrderHelper.create(code=stock, amount=amount, direction=OrderDir.SELL)
                 )
-                # 记录平仓 (若卖出被跌停拒单, deal_amount=0, 下一日会重新尝试并再次记录;
-                # 用 trade_open 存在与否避免重复记账)
-                if stock in self.trade_open:
-                    self.trades.append({
-                        "code": stock,
-                        "buy_date": self.trade_open[stock]["date"],
-                        "sell_date": trade_date_str,
-                        "buy_price": self.trade_open[stock]["price"],
-                        "sell_price": price,
-                        "pnl": pnl,
-                        "reason": reason,
-                    })
-                    del self.trade_open[stock]
+                # 只登记委托, 平仓在次日收到成交回报时按真实成交价入账 (跌停拒单不会产生幻影交易)
+                self.pending_sell[stock] = {"reason": reason, "date": trade_date_str}
                 # 止损/趋势破坏 → 进入冷却期, 防止次日被旧信号买回反复止损
                 if reason in ("止损", "趋势破坏"):
                     self.stop_cooldown_until[stock] = trade_date_str
-                print(f"[{trade_date_str}] 🔴 卖出({reason}): {stock} 盈亏={pnl:+.2%}")
+                print(f"[{trade_date_str}] 🔴 委托卖出({reason}): {stock} 盈亏≈{pnl:+.2%}")
 
         # 4️⃣ 买入决策 (大盘<MA20 暂停买入, 不清仓 —— 清仓由"市场风控离场"负责)
         if self.use_market_filter and not self._market_ok:
@@ -354,6 +340,8 @@ class TrendBacktestStrategy(BaseStrategy):
                     order_list.append(
                         OrderHelper.create(code=stock, amount=shares, direction=OrderDir.BUY)
                     )
+                    # 登记委托日: 成交后用它作为买入日 (deal_price="close", 决策日即成交日)
+                    self.pending_buy_date[stock] = trade_date_str
                     print(f"[{trade_date_str}] 🟢 买入: {stock} ({shares}股 @{price:.2f}, "
                           f"bias={safe.loc[stock,'bias_5d']:.3f}, score={safe.loc[stock,'score']:.2f})")
                     # 成本在下一日按实际成交价入账 (见步骤1)
@@ -500,12 +488,7 @@ def main():
     print(f"  最差: {report_df['return'].idxmin()} {report_df['return'].min():.2%}")
 
     # ---------- 保存回测绩效摘要 (供每日 predict 邮件展示) ----------
-    try:
-        import json as _json
-        from qlib_project.constants import TREND_BACKTEST_SUMMARY
-    except ImportError:
-        import json as _json
-        from constants import TREND_BACKTEST_SUMMARY
+    import json as _json
 
     _bm_total = float(bm_total) if (isinstance(bm_total, float) and not pd.isna(bm_total)) else None
     summary = {
@@ -555,7 +538,9 @@ def main():
     ax.set_title("Trend Strategy - Cumulative Return")
     ax.legend()
     ax.grid(True, alpha=0.3)
-    out_png = BASE_DIR / "trend_backtest_equity.png"
+    # 曲线与摘要放同一目录 (logs/): 原先的 BASE_DIR 在去 sys.path hack 时已删除, 会 NameError
+    out_png = TREND_BACKTEST_SUMMARY.parent / "trend_backtest_equity.png"
+    out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
     fig.savefig(out_png, dpi=120)
     print(f"\n💾 净值曲线已保存: {out_png}")

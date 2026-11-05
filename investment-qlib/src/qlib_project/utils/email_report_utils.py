@@ -253,7 +253,9 @@ def _render_operation_guidance(g) -> str:
         return ""
 
     mkt_ok = g.get("market_ok", True)
-    mkt_txt = "🟢 大盘在 MA20 上方" if mkt_ok else "🔴 大盘在 MA20 下方 (风险提醒, 仅供参考)"
+    buy_paused = bool(g.get("buy_paused")) or not mkt_ok
+    mkt_txt = ("🟢 大盘在 MA20 上方" if mkt_ok
+               else "🔴 大盘在 MA20 下方 → 暂停买入 (与回测风控口径一致)")
     if g.get("market_close") is not None:
         mkt_txt += f"　HS300 {g['market_close']:.2f} / MA20 {g['market_ma20']:.2f}"
     mkt_color = "#27ae60" if mkt_ok else "#e74c3c"
@@ -288,15 +290,24 @@ def _render_operation_guidance(g) -> str:
     else:
         holdings_html = "<p style='color:#7f8c8d;'>当前无持仓。</p>"
 
-    if g.get("buy_codes"):
+    cooldown_note = ""
+    if g.get("cooldown_blocked"):
+        cooldown_note = (f"<p style='color:#e67e22;font-size:13px;'>⏳ 冷却期禁买 "
+                         f"({g.get('cooldown_days')} 日内止损/趋势破坏): "
+                         f"{'、'.join(g['cooldown_blocked'])}</p>")
+
+    if buy_paused:
+        buy_note = ("<p style='color:#e74c3c;font-weight:bold;'>⛔ 今日暂停买入: "
+                    "沪深300 收盘低于 MA20, 与回测 use_market_filter 口径一致。"
+                    "已有持仓按各自规则(到期/止损/止盈/趋势破坏)继续管理。</p>")
+    elif g.get("buy_codes"):
         buy_note = (f"<p style='color:#27ae60;font-weight:bold;'>🟢 明日可买入候选 ({len(g['buy_codes'])}): "
                     f"{'、'.join(g['buy_codes'])}</p>"
                     f"<p style='color:#7f8c8d;font-size:12px;'>每仓等权 = 可用资金 × 0.98 / {g.get('max_positions')}; "
                     f"买入后持有 {g.get('hold_days')} 日, 止损 {g.get('stop_loss'):+.0%}, 止盈 {g.get('take_profit'):+.0%}</p>")
-    elif mkt_ok:
-        buy_note = "<p style='color:#7f8c8d;'>今日过滤后无符合买入条件的候选, 保持空仓/观察。</p>"
     else:
-        buy_note = "<p style='color:#e74c3c;'>⚠️ 大盘在 MA20 下方 (风险提醒, 仅供参考)。</p>"
+        buy_note = "<p style='color:#7f8c8d;'>今日过滤后无符合买入条件的候选, 保持空仓/观察。</p>"
+    buy_note += cooldown_note
 
     return f"""
     <div class="summary">
