@@ -355,8 +355,10 @@ class TrendBacktestStrategy(BaseStrategy):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--pred", type=str, default=None, help="信号文件, 默认 TREND_SIGNAL_FILE")
-    parser.add_argument("--start", type=str, default="2026-02-10")
-    parser.add_argument("--end", type=str, default="2026-09-25")
+    parser.add_argument("--start", type=str, default=TREND_RULES["backtest_start"],
+                        help="回测起点; 默认取 TREND_RULES.backtest_start (需覆盖一次完整闸门开→关)")
+    parser.add_argument("--end", type=str, default=None,
+                        help="回测终点; 省略 = 信号最后一天 + signal_max_age 自然日 (让最后一批仓走完)")
     parser.add_argument("--topk", type=int, default=TREND_RULES["topk"], help="每次买入的股票数(信号日)")
     parser.add_argument("--max-positions", type=int, default=TREND_RULES["max_positions"], help="持有股票数上限")
     parser.add_argument("--hold-days", type=int, default=TREND_RULES["hold_days"])
@@ -391,6 +393,21 @@ def main():
     print(f"信号范围: {pred_df.index.get_level_values('datetime').min()} ~ "
           f"{pred_df.index.get_level_values('datetime').max()}, 共 {len(pred_df)} 条")
 
+    # 回测终点: 省略时跟随信号最后一天 + signal_max_age, 让最后一批仓位按规则走完。
+    # (信号过期后不会再开新仓, 所以 end 设得再晚也只是空跑, 不会产生虚假交易)
+    _sig_start = pd.Timestamp(pred_df.index.get_level_values("datetime").min())
+    _sig_end = pd.Timestamp(pred_df.index.get_level_values("datetime").max())
+    if args.end:
+        backtest_end = args.end
+    else:
+        backtest_end = (_sig_end + pd.Timedelta(days=TREND_RULES["signal_max_age"])).strftime("%Y-%m-%d")
+    if pd.Timestamp(args.start) < _sig_start:
+        print(f"⚠️ 起点 {args.start} 早于信号起点 {_sig_start.date()}, 前段只会空跑(无信号)")
+    if pd.Timestamp(backtest_end) > _sig_end + pd.Timedelta(days=TREND_RULES["signal_max_age"]):
+        print(f"⚠️ 终点 {backtest_end} 距信号末日 {pd.Timestamp(_sig_end).date()} "
+              f"超过 {TREND_RULES['signal_max_age']} 天, 后半段不会有买入")
+    print(f"🗓 回测窗口: {args.start} ~ {backtest_end}")
+
     strategy_config = {
         "class": "TrendBacktestStrategy",
         "module_path": "__main__",
@@ -420,7 +437,7 @@ def main():
     print("🚀 开始回测...")
     report_dict, indicator_dict = backtest(
         start_time=args.start,
-        end_time=args.end,
+        end_time=backtest_end,
         strategy=strategy_config,
         executor=executor_config,
         benchmark="SH000300",
