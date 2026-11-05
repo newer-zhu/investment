@@ -401,6 +401,12 @@ def main():
         backtest_end = args.end
     else:
         backtest_end = (_sig_end + pd.Timedelta(days=TREND_RULES["signal_max_age"])).strftime("%Y-%m-%d")
+    # 不能超过行情日历末日: qlib 会用交易所日历把窗口补到 end, 多出来的日子是"全 0 收益",
+    # 会把交易日数、日均换手、年化都稀释掉。
+    _data_end = pd.Timestamp(D.calendar()[-1])
+    if pd.Timestamp(backtest_end) > _data_end:
+        print(f"ℹ️ 终点 {backtest_end} 超出行情末日, 收敛到 {_data_end.date()}")
+        backtest_end = _data_end.strftime("%Y-%m-%d")
     if pd.Timestamp(args.start) < _sig_start:
         print(f"⚠️ 起点 {args.start} 早于信号起点 {_sig_start.date()}, 前段只会空跑(无信号)")
     if pd.Timestamp(backtest_end) > _sig_end + pd.Timedelta(days=TREND_RULES["signal_max_age"]):
