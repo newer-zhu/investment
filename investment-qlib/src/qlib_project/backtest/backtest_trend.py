@@ -75,7 +75,8 @@ class TrendBacktestStrategy(BaseStrategy):
                  min_price=1.0, signal_max_age=10, use_market_filter=False,
                  vol_ratio_max=1.5, trend_break_min_hold=2,
                  market_exit=True, trend_exit_ma=10, trend_exit_buffer=0.01,
-                 market_gate_buffer=0.0, market_gate_confirm=1, **kwargs):
+                 market_gate_buffer=0.0, market_gate_confirm=1,
+                 cooldown_days=None, cooldown_all_exits=False, **kwargs):
         self.signal = signal
         self.topk = topk
         self.max_positions = max_positions
@@ -93,6 +94,10 @@ class TrendBacktestStrategy(BaseStrategy):
         self.trend_exit_buffer = trend_exit_buffer        # 趋势破坏缓冲带(收盘需跌破均线该比例才触发)
         self.market_gate_buffer = float(market_gate_buffer)   # 闸门滞回带半宽(0=原逻辑)
         self.market_gate_confirm = int(market_gate_confirm)   # 闸门翻态需连续确认天数
+        # 冷却期: 默认只对"止损/趋势破坏"生效(止盈/到期属主动兑现)。
+        # cooldown_all_exits=True 时所有卖出原因都冷却 —— 用于验证"卖出后立刻买回同票"的摩擦成本。
+        self.stop_cooldown_days = int(cooldown_days or self.STOP_COOLDOWN_DAYS)
+        self.cooldown_all_exits = bool(cooldown_all_exits)
 
         # 持仓簿记 (只记录实际成交的持仓)
         self.holding_days: dict = {}     # stock -> 已持有天数
@@ -312,7 +317,8 @@ class TrendBacktestStrategy(BaseStrategy):
                 # 只登记委托, 平仓在次日收到成交回报时按真实成交价入账 (跌停拒单不会产生幻影交易)
                 self.pending_sell[stock] = {"reason": reason, "date": trade_date_str}
                 # 止损/趋势破坏 → 进入冷却期, 防止次日被旧信号买回反复止损
-                if reason in ("止损", "趋势破坏"):
+                # (cooldown_all_exits=True 时到期/止盈也冷却, 用来压掉"卖出即买回"的摩擦)
+                if self.cooldown_all_exits or reason in ("止损", "趋势破坏"):
                     self.stop_cooldown_until[stock] = trade_date_str
                 print(f"[{trade_date_str}] 🔴 委托卖出({reason}): {stock} 盈亏≈{pnl:+.2%}")
 
@@ -364,7 +370,7 @@ class TrendBacktestStrategy(BaseStrategy):
         cooldown_reject = set()
         expired = []
         for s, d in list(self.stop_cooldown_until.items()):
-            if (pd.Timestamp(trade_date_str) - pd.Timestamp(d)).days <= self.STOP_COOLDOWN_DAYS:
+            if (pd.Timestamp(trade_date_str) - pd.Timestamp(d)).days <= self.stop_cooldown_days:
                 cooldown_reject.add(s)
             else:
                 expired.append(s)
@@ -427,6 +433,10 @@ def main():
                         help="闸门滞回带半宽: 跌破MA20*(1-b)才关, 站上MA20*(1+b)才开 (0=关闭滞回)")
     parser.add_argument("--gate-confirm", type=int, default=TREND_RULES["market_gate_confirm"],
                         help="闸门翻态需连续确认的交易日数 (1=当日翻转)")
+    parser.add_argument("--cooldown-days", type=int, default=None,
+                        help="卖出后禁止重买同一只票的自然日数 (默认 TREND_RULES.stop_cooldown_days)")
+    parser.add_argument("--cooldown-all", type=int, default=0,
+                        help="1=所有卖出原因(含止盈/到期)都进入冷却, 用于压掉卖出即买回的摩擦")
     args = parser.parse_args()
     TRADE_SINK.clear()          # 同一进程内多次回测时避免明细累加
     GATE_STATS.clear()
@@ -487,6 +497,8 @@ def main():
             "market_exit": bool(args.market_exit),
             "market_gate_buffer": args.gate_buffer,
             "market_gate_confirm": args.gate_confirm,
+            "cooldown_days": args.cooldown_days,
+            "cooldown_all_exits": bool(args.cooldown_all),
             "min_price": TREND_RULES["min_price"],
             "signal_max_age": TREND_RULES["signal_max_age"],
         },
@@ -559,8 +571,17 @@ def main():
         _avg_w = _p[_win].mean() if _win.any() else 0.0
         _avg_l = _p[~_win].mean() if (~_win).any() else 0.0
         _pf = (abs(_avg_w / _avg_l) if _avg_l else float("inf"))
+        # 平均实际持有天数: hold_days 只是"最晚到期", 真正决定换手的是提前退出的频率
+        _hd = (pd.to_datetime(_tdf["sell_date"]) - pd.to_datetime(_tdf["buy_date"])).dt.days
         print(f"\n🧾 交易统计: {len(_tdf)} 笔  胜率 {_win.mean():.1%}  "
-              f"平均 {_p.mean():+.2%}  盈亏比 {_pf:.2f}")
+              f"平均 {_p.mean():+.2%}  盈亏比 {_pf:.2f}  平均持有 {_hd.mean():.1f} 天")
+        # 快速往返: 同一只票卖出后 3 天内又被买回 —— 纯手续费摩擦, 是换手率的主要来源之一
+        _t = _tdf.sort_values(["code", "buy_date"]).copy()
+        _prev_sell = _t.groupby("code")["sell_date"].shift()
+        _gap = (pd.to_datetime(_t["buy_date"]) - pd.to_datetime(_prev_sell)).dt.days
+        _rt = int((_gap <= 3).sum())
+        print(f"     快速往返(卖出3日内买回同票): {_rt} 笔 / {len(_tdf)} 笔 "
+              f"({_rt / len(_tdf):.0%})")
         _by = _tdf.groupby("reason")["pnl"].agg(["count", "mean"])
         for _r, _row in _by.sort_values("count", ascending=False).iterrows():
             print(f"     {_r:<8} {int(_row['count']):>3} 笔  平均 {_row['mean']:+.2%}")
