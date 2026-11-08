@@ -208,6 +208,12 @@ $PY -m qlib_project.backtest.backtest_trend --start 2026-01-05 --end 2026-11-04 
 - 数据更新依赖容器 `quirky_joliot` 内 `dolt fetch origin master` 从 dolthub S3 拉增量，
   境内网络偶发失败（日志里表现为 `Get "https://dolthub-chunks-prod.s3..."` 超时，重试 3 次后放弃）。
   失败时 pipeline 只跳过 predict、不动旧数据，需要时可手动重跑或给容器配代理。
+- **容器脚本补丁需手工保留**：`dump_qlib_bin.sh` 结尾生成 tarball 的 `tar` 命令早已注释，
+  却留着 `ls -lh ./qlib_bin.tar.gz`（必返回非 0，导致"数据写完了却报失败"）。已在容器内就地
+  打补丁（原文件备份 `dump_qlib_bin.sh.bak`），但**容器重建会丢**。宿主机侧已加兜底判据
+  （日历推进到当天即判成功），所以丢了也只影响日志措辞，不影响 predict。
+  重建容器后想彻底干净，可执行：
+  `docker exec quirky_joliot sed -i 's#^ls -lh ./qlib_bin.tar.gz#[ -f ./qlib_bin.tar.gz ] \&\& ls -lh ./qlib_bin.tar.gz || echo "[INFO] no tarball"#' /investment_data/dump_qlib_bin.sh`
 - 价格口径：回测全程用复权价 `$close`（qlib 账户即复权口径，内部自洽）；实盘持仓指导用真实价
   `$close/$factor`（因为你的成本价是真实现金价）。两者只在持有期内恰好除权时才有差异，
   最多影响一次止损/止盈触发时点，长期可忽略。
