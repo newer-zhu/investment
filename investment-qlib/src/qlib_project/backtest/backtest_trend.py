@@ -76,6 +76,7 @@ class TrendBacktestStrategy(BaseStrategy):
                  vol_ratio_max=1.5, trend_break_min_hold=2,
                  market_exit=True, trend_exit_ma=10, trend_exit_buffer=0.01,
                  market_gate_buffer=0.0, market_gate_confirm=1,
+                 gate_slots=None,
                  cooldown_days=None, cooldown_all_exits=False, **kwargs):
         self.signal = signal
         self.topk = topk
@@ -94,6 +95,13 @@ class TrendBacktestStrategy(BaseStrategy):
         self.trend_exit_buffer = trend_exit_buffer        # 趋势破坏缓冲带(收盘需跌破均线该比例才触发)
         self.market_gate_buffer = float(market_gate_buffer)   # 闸门滞回带半宽(0=原逻辑)
         self.market_gate_confirm = int(market_gate_confirm)   # 闸门翻态需连续确认天数
+        # 分层仓位(可选): "偏离度阈值:目标仓位数" 的逗号列表, 例如 "0.02:3,0.00:2"
+        #   → 收盘高于 MA20 2% 时满仓 3 只; 0~2% 时只允许 2 只; 跌破下轨 → 0 只。
+        # 目的: 把"0% 或 100%"的二元开关换成连续档位, 缓解"开闸即满仓、单批建仓决定整月"。
+        # 只影响开仓上限, 不强制减仓 (避免为降档而卖出, 白付摩擦)。
+        # 置 None = 保持原二元行为。
+        self.gate_slots_spec = gate_slots or ""
+        self.gate_slots = self._parse_gate_slots(self.gate_slots_spec)
         # 冷却期: 默认只对"止损/趋势破坏"生效(止盈/到期属主动兑现)。
         # cooldown_all_exits=True 时所有卖出原因都冷却 —— 用于验证"卖出后立刻买回同票"的摩擦成本。
         self.stop_cooldown_days = int(cooldown_days or self.STOP_COOLDOWN_DAYS)
@@ -111,6 +119,7 @@ class TrendBacktestStrategy(BaseStrategy):
         # 闸门状态缓存: 一次性算出整段(含 warmup)的 MA20 闸门序列, 逐日查表。
         # 与实盘 gate_on_date 用同一个状态机, 且都带同样的历史 warmup, 结果严格一致。
         self._gate_map = None
+        self._gate_dev_map = {}     # 日期 -> 指数相对 MA20 的偏离度 (close/ma20 - 1)
         self._gate_count = 0        # 翻态次数(用于对照实验的 whipsaw 统计)
 
         # 交易日志 (用于胜率统计)
@@ -127,6 +136,49 @@ class TrendBacktestStrategy(BaseStrategy):
         super().__init__(**kwargs)
 
     # ---------------- 大盘闸门 ----------------
+    @staticmethod
+    def _parse_gate_slots(spec):
+        """解析 "0.02:3,0.00:2" → [(0.02, 3), (0.00, 2)] (按阈值降序)。
+
+        写错格式不抛异常, 直接忽略该层并打印提示: 风控参数错误不该让回测崩掉。
+        """
+        if not spec:
+            return []
+        out = []
+        for part in str(spec).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                thr_s, slot_s = part.split(":")
+                out.append((float(thr_s), int(slot_s)))
+            except ValueError:
+                print(f"⚠️ --gate-slots 无法解析 '{part}', 已忽略")
+        return sorted(out, key=lambda x: x[0], reverse=True)
+
+    def _target_slots(self, asof_ts):
+        """当日允许的最大持仓只数 (0 = 暂停买入)。
+
+        语义分工 (重要):
+          - 闸门 (_market_ok) 决定"能不能买": 关闭 → 0 只。带内(滞回带)仍算开着。
+          - 分层 (gate_slots) 只决定"开着的时候用几个槽": 1 ~ max_positions。
+        不能让分层去覆盖闸门 —— 否则 "0.00:1" 会把 MA20 下方 0~1% 的带内日子
+        也停成空仓, 等于偷偷把闸门改严了, 对照实验就不再是"只改仓位"。
+        """
+        if not self.gate_slots:
+            return self.max_positions if self._market_ok else 0
+        if not self._market_ok:
+            return 0
+        # 闸门开着: 逐档往下找; 带内(偏离度低于最低档阈值)退到最低档, 且至少 1 只
+        floor_slots = max(1, min(self.gate_slots[-1][1], self.max_positions))
+        dev = self._gate_dev_map.get(pd.Timestamp(asof_ts).strftime("%Y-%m-%d"))
+        if dev is None or not np.isfinite(dev):
+            return self.max_positions          # 取不到偏离度: fail-open, 不因数据缺失而减仓
+        for thr, slots in self.gate_slots:
+            if dev >= thr:
+                return max(1, min(int(slots), self.max_positions))
+        return floor_slots
+
     def _market_ok_on(self, asof_ts):
         """返回 asof 日大盘闸门状态 (True=可买入)。
 
@@ -150,6 +202,9 @@ class TrendBacktestStrategy(BaseStrategy):
                 GATE_STATS["flips"] = flips
                 self._gate_map = {d.strftime("%Y-%m-%d"): bool(v)
                                   for d, v in zip(ser.index, ser["ok"])}
+                self._gate_dev_map = {d.strftime("%Y-%m-%d"): float(c) / float(m) - 1.0
+                                      for d, c, m in zip(ser.index, ser["close"], ser["ma20"])
+                                      if m and np.isfinite(m) and np.isfinite(c)}
                 print(f"🚦 闸门参数: 滞回带 {self.market_gate_buffer:.1%} / "
                       f"连续确认 {self.market_gate_confirm} 天 → 区间内翻态 {flips} 次")
                 # 打印当前参数下的开关日期, 便于直观对照 whipsaw 是否减少
@@ -323,12 +378,17 @@ class TrendBacktestStrategy(BaseStrategy):
                 print(f"[{trade_date_str}] 🔴 委托卖出({reason}): {stock} 盈亏≈{pnl:+.2%}")
 
         # 4️⃣ 买入决策 (大盘<MA20 暂停买入, 不清仓 —— 清仓由"市场风控离场"负责)
-        if self.use_market_filter and not self._market_ok:
+        # 目标仓位数由闸门给出: 分层模式按"指数相对 MA20 的偏离度"取档, 未配置时退化为二元(满或零)。
+        target_slots = self.max_positions if not self.use_market_filter else self._target_slots(asof_date)
+        if self.use_market_filter and target_slots <= 0:
             print(f"[{trade_date_str}] ⚠️ 大盘在 MA20 下方，暂停买入")
             return TradeDecisionWO(order_list, self)
+        if self.gate_slots and target_slots < self.max_positions:
+            dev = self._gate_dev_map.get(asof_str, float("nan"))
+            print(f"[{trade_date_str}] 🟡 偏离 MA20 {dev:+.2%} → 分层限仓 {target_slots}/{self.max_positions} 只")
 
         active = len([s for s in current_holdings if s not in stocks_to_sell])
-        slots_left = self.max_positions - active
+        slots_left = target_slots - active
         if slots_left <= 0:
             return TradeDecisionWO(order_list, self)
 
@@ -433,6 +493,9 @@ def main():
                         help="闸门滞回带半宽: 跌破MA20*(1-b)才关, 站上MA20*(1+b)才开 (0=关闭滞回)")
     parser.add_argument("--gate-confirm", type=int, default=TREND_RULES["market_gate_confirm"],
                         help="闸门翻态需连续确认的交易日数 (1=当日翻转)")
+    parser.add_argument("--gate-slots", type=str, default=TREND_RULES.get("market_gate_slots") or "",
+                        help="分层限仓: '偏离度阈值:目标仓位数' 的逗号列表, 如 '0.02:3,0.00:2'; "
+                             "空=保持二元开关(满仓或空仓)")
     parser.add_argument("--cooldown-days", type=int, default=None,
                         help="卖出后禁止重买同一只票的自然日数 (默认 TREND_RULES.stop_cooldown_days)")
     parser.add_argument("--cooldown-all", type=int, default=0,
@@ -497,6 +560,7 @@ def main():
             "market_exit": bool(args.market_exit),
             "market_gate_buffer": args.gate_buffer,
             "market_gate_confirm": args.gate_confirm,
+            "gate_slots": args.gate_slots,
             "cooldown_days": args.cooldown_days,
             "cooldown_all_exits": bool(args.cooldown_all),
             "min_price": TREND_RULES["min_price"],
@@ -593,7 +657,8 @@ def main():
           f"趋势破坏退出={trend_exit_desc} "
           f"MA20风控={'开' if args.market_filter else '关'}"
           f"{' + 全仓离场' if args.market_exit else ''} "
-          f"闸门滞回={args.gate_buffer:.1%}/确认{args.gate_confirm}日")
+          f"闸门滞回={args.gate_buffer:.1%}/确认{args.gate_confirm}日"
+          f"{' 分层限仓=' + args.gate_slots if args.gate_slots else ''}")
 
     # 月度收益
     monthly = report_df["return"].resample("ME").apply(lambda x: (1 + x).prod() - 1)
@@ -632,6 +697,7 @@ def main():
             "market_exit": bool(args.market_exit),
             "market_gate_buffer": args.gate_buffer,
             "market_gate_confirm": args.gate_confirm,
+            "gate_slots": args.gate_slots,
         },
         "stats": {
             "cum_return": float(total - 1),

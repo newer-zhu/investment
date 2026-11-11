@@ -69,6 +69,10 @@ TREND_RULES = {
     # confirm=2 在 buffer=0 时反而更差(-16% vs -10.6%), 收益不稳定, 故保持 1。
     "market_gate_buffer": 0.01,
     "market_gate_confirm": 1,
+    # 分层限仓(实验性, 默认 None = 保持二元开关): "偏离度阈值:目标仓位数" 逗号列表。
+    # 例 "0.02:3,0.00:2" → 高于 MA20 2% 满仓 3 只; 0~2% 最多 2 只; 跌破下轨 0 只。
+    # 目的: 缓解"开闸即满仓 3 只 → 单批建仓质量决定整月"。仅限制开仓上限, 不强制减仓。
+    "market_gate_slots": None,
     # 止损/趋势破坏卖出后, 多少自然日内禁止重买同一只票 (防 whipsaw, 回测与实盘共用)
     "stop_cooldown_days": 3,
     "signal_max_age": 10,
