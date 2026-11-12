@@ -44,6 +44,89 @@ from qlib_project.strategy.trend_strategy import (
     apply_trend_buy_filter, _features_single_day,
 )
 
+# 保留原始引用: 后面装特征面板缓存时要用它做"未命中"回落, 避免多次安装互相嵌套。
+_ORIG_FEATURES_SINGLE_DAY = _features_single_day
+
+
+# ============================================================
+# 单日特征缓存: 全区间一次取数, 逐日切片
+# ============================================================
+# 逐日循环里每天都要调一次 _features_single_day。D.features 每次都会走一遍 qlib
+# 表达式引擎(默认 kernels=6 还要现拉多进程), 单日上千只票就要几秒 —— 全年 200 天
+# 的纯取数时间会到半小时以上, 之前网格实验慢到跑不完就是这个原因。
+# 这里把回测区间内需要的表达式一次性查出来按日期切好; 数值与"每天单独查一次"
+# 完全一致(同一表达式、同一份 bin, 只是把区间从 1 天扩到整段)。
+_FEATURE_PANEL_EXPRS = (
+    "$close",
+    "$close / Mean($close, 5) - 1",
+    "$close / Mean($close, 10) - 1",
+    "$close / Mean($close, 20) - 1",
+    "$amount / Mean($amount, 5)",
+    "($close / Ref($close, 1)) * (Ref($factor, 1) / $factor) - 1",
+)
+# 同一进程内反复回测(参数网格/调参)时, 面板参数通常完全一样, 直接复用
+_PANEL_MEMO: dict = {}
+
+
+def _build_feature_panel(codes, start, end):
+    """一次性取好 codes 在整个区间的特征, 返回 {日期: DataFrame(index=instrument)}。
+
+    失败/为空时返回 {} → 调用方退化为逐日查库(慢但结果一样), 不影响正确性。
+    """
+    key = (tuple(sorted(codes)), start, end)
+    if key in _PANEL_MEMO:
+        return _PANEL_MEMO[key]
+    try:
+        df = D.features(list(codes), list(_FEATURE_PANEL_EXPRS),
+                        start_time=start, end_time=end)
+    except Exception as e:                                  # noqa: BLE001
+        print(f"⚠️ 特征面板预取失败, 退化为逐日查询: {e}")
+        return {}
+    if df is None or df.empty:
+        return {}
+    df = df.reset_index()
+    df["instrument"] = df["instrument"].astype(str).str.upper()
+    df["datetime"] = pd.to_datetime(df["datetime"])
+    # D.features 列顺序 == 表达式顺序, 按原序改名(不能用排序后的列, 会错位)
+    field_cols = list(df.columns)[2:len(_FEATURE_PANEL_EXPRS) + 2]
+    df = df.rename(columns=dict(zip(field_cols, _FEATURE_PANEL_EXPRS)))
+    panel = {d: sub.set_index("instrument")[list(_FEATURE_PANEL_EXPRS)]
+             for d, sub in df.groupby("datetime", sort=False)}
+    _PANEL_MEMO[key] = panel
+    return panel
+
+
+def _install_feature_cache(panel):
+    """把面板装成 _features_single_day 的加速版: 命中走内存, 未命中回落原函数。
+
+    先无条件还原成原函数: 同一进程里连续跑多组参数时(其中某组用了 --no-panel-cache),
+    否则会残留上一组的面板, 拿到过期数据。
+    """
+    globals()["_features_single_day"] = _ORIG_FEATURES_SINGLE_DAY
+    # apply_trend_buy_filter 内部调的是 trend_strategy 模块里的同名函数, 同样要还原/替换
+    import qlib_project.strategy.trend_strategy as _ts
+    _ts._features_single_day = _ORIG_FEATURES_SINGLE_DAY
+    if not panel:
+        return
+
+    def cached(codes, fields, trade_date, names):
+        if not codes:
+            return pd.DataFrame(columns=names)
+        sub = panel.get(pd.Timestamp(trade_date).normalize())
+        if sub is None or any(f not in sub.columns for f in fields):
+            return _ORIG_FEATURES_SINGLE_DAY(codes, fields, trade_date, names)
+        idx = sub.index.intersection(pd.Index([str(c).upper() for c in codes]))
+        if len(idx) == 0:
+            return pd.DataFrame(columns=names)
+        out = sub.loc[idx, list(fields)].copy()
+        out.columns = names
+        return out
+
+    globals()["_features_single_day"] = cached
+    # apply_trend_buy_filter 内部调的是 trend_strategy 模块里的同名函数, 同样替换
+    import qlib_project.strategy.trend_strategy as _ts
+    _ts._features_single_day = cached
+
 
 # ============================================================
 # 策略
@@ -500,11 +583,18 @@ def main():
                         help="卖出后禁止重买同一只票的自然日数 (默认 TREND_RULES.stop_cooldown_days)")
     parser.add_argument("--cooldown-all", type=int, default=0,
                         help="1=所有卖出原因(含止盈/到期)都进入冷却, 用于压掉卖出即买回的摩擦")
+    parser.add_argument("--no-panel-cache", action="store_true",
+                        help="关闭特征面板预取, 退回逐日查库(慢很多, 仅用于核对两种取数结果是否一致)")
     args = parser.parse_args()
     TRADE_SINK.clear()          # 同一进程内多次回测时避免明细累加
     GATE_STATS.clear()
 
-    qlib.init(provider_uri=str(DATA_PATH), region="cn")
+    # kernels=1: 回测里的取数都是"少数几只票 / 少量日期"的小查询, 而 qlib 默认
+    # kernels=6 + joblib_backend=multiprocessing, 每次 D.features 都要现拉 6 个进程
+    # (每次 spawn 还要重新 import qlib, 单次开销几秒), 逐日跑 200 天就是几小时。
+    # 串行只影响速度, 不影响任何数值; 且省掉多进程后, 单进程内反复跑多组参数也不会
+    # 因为 __main__ 重入而报 "bootstrapping phase" 错误。
+    qlib.init(provider_uri=str(DATA_PATH), region="cn", kernels=1)
     pred_path = Path(args.pred) if args.pred else TREND_SIGNAL_FILE
     if not Path(pred_path).exists():
         print(f"❌ 找不到信号文件: {pred_path}")
@@ -541,6 +631,18 @@ def main():
         print(f"⚠️ 终点 {backtest_end} 距信号末日 {pd.Timestamp(_sig_end).date()} "
               f"超过 {TREND_RULES['signal_max_age']} 天, 后半段不会有买入")
     print(f"🗓 回测窗口: {args.start} ~ {backtest_end}")
+
+    # ---- 特征面板预取: 逐日循环里只做内存切片, 不再每天查库(数值不变, 纯提速) ----
+    _panel_start = (pd.Timestamp(args.start) - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
+    _panel = {} if args.no_panel_cache else _build_feature_panel(
+        pred_df.index.get_level_values("instrument").unique(),
+        _panel_start, backtest_end,
+    )
+    if _panel:
+        print(f"⚡ 特征面板已预取: {len(_panel)} 个交易日 x "
+              f"{len(pred_df.index.get_level_values('instrument').unique())} 只票 "
+              f"({_panel_start} ~ {backtest_end})")
+    _install_feature_cache(_panel)
 
     strategy_config = {
         "class": "TrendBacktestStrategy",
