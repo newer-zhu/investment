@@ -314,8 +314,9 @@ class TrendBacktestStrategy(BaseStrategy):
         trade_date_str = pd.Timestamp(trade_date).strftime("%Y-%m-%d")
         order_list = []
 
-        # 决策基准日 asof = 上一交易日: T日收盘拿到T日数据出信号/决策, 次日(T+1)开盘执行,
-        # 消除"当日收盘决策+当日收盘成交"的前视偏差。所有信号/止盈/止损/到期判断都用 asof 收盘数据。
+        # 决策基准日 asof = 上一交易日: 只用 asof 及以前的收盘数据出信号/做止盈止损判定,
+        # 委托在 T 日按 T 日收盘价成交 (deal_price="close", 见 exchange_kwargs), 即 "T-1 决策 → T 收盘执行"。
+        # 所有信号/止盈/止损/到期判断都用 asof 收盘数据, 不含 T 日任何信息, 无前视。
         _td_ts = pd.Timestamp(trade_date)
         asof_idx = int(np.searchsorted(self.cal, _td_ts)) - 1
         if asof_idx < 0:                      # 回测起始日无上一交易日, 空仓等待
@@ -389,7 +390,7 @@ class TrendBacktestStrategy(BaseStrategy):
             ["$close",
              "$close / Mean($close, 5) - 1",
              "$close / Mean($close, 10) - 1"],
-            asof_date,        # 决策基准日收盘价(次日开盘执行, 无前视)
+            asof_date,        # 决策基准日收盘价(T 日收盘成交, 无前视)
             ["price", "bias_5d", "bias_10d"],
         )
 
@@ -494,7 +495,7 @@ class TrendBacktestStrategy(BaseStrategy):
             return TradeDecisionWO(order_list, self)
 
         # --- 候选过滤: 与趋势实盘 (trend_strategy.predict_day) 共用同一函数, 保证二者一致 ---
-        # 用 asof(上一交易日)收盘数据做筛选, 次日开盘执行, 无前视
+        # 用 asof(上一交易日)收盘数据做筛选, T 日收盘成交, 无前视
         sc = cur_scores.reset_index()
         sc["instrument"] = sc["instrument"].astype(str).str.upper()
         sc = sc.set_index("instrument")["score"]
