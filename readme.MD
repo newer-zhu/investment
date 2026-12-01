@@ -73,6 +73,14 @@ $PY -m qlib_project.backtest.backtest_trend
 $PY -m qlib_project.scripts.is_trading_day               # 今天
 $PY -m qlib_project.scripts.is_trading_day --date 2026-10-05
 
+# 闸门预检：只 dolt pull + 查沪深300，判断开闸/关闸（约 1 分钟，不转 bin）
+$PY -m qlib_project.scripts.gate_precheck
+# → 退出码 0=开闸 10=关闸 20=无法判定；stdout 末行 GATE_OPEN / GATE_CLOSED / GATE_UNKNOWN
+
+# 闸门优先的每日流水线（定时任务调这个）：闸门关就跳过 9 分钟的 bin 转换
+bash src/qlib_project/scripts/run_gate_pipeline.sh           # 同一天只跑一次
+bash src/qlib_project/scripts/run_gate_pipeline.sh --force   # 强制重跑
+
 # 持仓与操作指导
 $PY -m qlib_project.strategy.position_manager --mode=status
 $PY -m qlib_project.strategy.position_manager --mode=buy --code SZ002156 --shares 500 --price 12.34
@@ -252,6 +260,40 @@ $PY -m qlib_project.backtest.backtest_trend --start 2026-01-05 --end 2026-11-06 
 
 - 想核对两种取数是否一致：`--no-panel-cache`（退回逐日查库，慢很多）。
 - 面板按 `(股票集合, 起止日)` 记忆化，同进程内跑多组参数只付一次预取成本。
+
+## 闸门优先的每日流水线（省掉闸门关闭日的 9 分钟转换）
+
+完整数据更新分两段：`dolt pull`（约 1 分钟）+ 转 qlib bin（约 9 分钟）。
+闸门关着的日子反正不买，第二段纯属浪费 —— 2026 年 10~11 月就连续关了一个多月。
+
+`run_gate_pipeline.sh` 把顺序改成"先判闸门、再决定拉不拉"：
+
+1. `is_trading_day` 不是交易日直接退出；
+2. `gate_precheck`：只 pull + 从 dolt 查沪深300 收盘，走同一套状态机判闸门（约 1 分钟）；
+3. 闸门关 → 记一行日志收工；闸门开（或判定失败时保守处理）→ 调 `run_daily_pipeline.sh` 跑全量。
+
+**判定口径**（`gate_precheck.py`）：历史状态用本地 qlib 数据回放（完整历史，状态最准），
+dolt 里比本地新的几天用同一状态机续算。MA20 一律用 dolt 自己的收盘算 —— qlib 的 `$close`
+对 SH000300 做了整体缩放，两边不能混；但 `close/MA20` 是尺度无关的比值，所以状态机可以无缝接续。
+已验证：从 11-13 / 11-20 / 11-24 / 11-25 / 11-26 / 11-30 六个截断日续算，最终状态全部收敛到真值。
+
+**幂等**：`logs/.gate_pipeline_done` 记当天日期，`logs/.gate_pipeline.lock` 做互斥。
+launchd 与 WorkBuddy 定时任务同时触发也不会重复拉数据 / 重复发邮件；后来者直接输出当天摘要。
+
+### 调度安排
+
+- **WorkBuddy 定时任务**「趋势策略每日预测（闸门优先）」：工作日 22:00 执行 `run_gate_pipeline.sh`，并把结果汇报到会话里。
+- **launchd**（`com.investment.trendpipeline.plist`）原本直线调用 `run_daily_pipeline.sh`（不判闸门）。
+  2026-12-02 已把它改指向 `run_gate_pipeline.sh`，备份在 `.plist.bak-20261202`。
+  但当时 `launchctl bootstrap` 对任何 plist 都返回 `5: Input/output error`（连最小测试 plist 也失败），
+  **任务处于未加载状态**，需要在用户自己的终端里恢复：
+
+  ```bash
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.investment.trendpipeline.plist
+  launchctl print gui/$(id -u)/com.investment.trendpipeline | grep -E "state|Hour|Minute"
+  ```
+
+  想退回旧行为：`cp com.investment.trendpipeline.plist.bak-20261202 com.investment.trendpipeline.plist` 再 bootstrap。
 
 ## 已知限制
 
