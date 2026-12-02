@@ -24,6 +24,11 @@ LOCK_DIR="$LOG_DIR/.gate_pipeline.lock"
 SUMMARY_FILE="$LOG_DIR/.last_gate_summary.txt"
 LOG="$LOG_DIR/daily_gate_$(date +%Y%m%d).log"
 
+# launchd 给的是精简 PATH (/usr/bin:/bin:/usr/sbin:/sbin), 里面没有 /usr/local/bin,
+# 而 docker 在 /usr/local/bin/docker → gate_precheck 的 subprocess 会抛 FileNotFoundError
+# 并报"docker 命令不存在"(rc=127)。此处显式补齐, 与 run_daily_pipeline.sh 保持一致。
+export PATH="/Users/zhuhongduo/miniconda3/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+
 export PYTHONPATH="$PROJECT_ROOT/src:${PYTHONPATH:-}"
 mkdir -p "$LOG_DIR"
 
