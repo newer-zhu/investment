@@ -17,10 +17,10 @@ investment/
 │   │   └── positions/                # 实盘持仓 json
 │   ├── src/qlib_project/
 │   │   ├── constants.py              # 全部路径 + TREND_RULES（规则单一事实源）
-│   │   ├── strategy/                 # trend_strategy(训练/预测) position_manager(持仓) rebound(停用)
-│   │   ├── select/                   # select_trend(在用) build_base_pool(池生成) select_tech/trash(旧)
+│   │   ├── strategy/                 # trend_strategy(训练/预测) position_manager(持仓)
+│   │   ├── select/                   # select_trend(在用) build_base_pool(池生成)
 │   │   ├── backtest/backtest_trend.py
-│   │   ├── utils/                    # secrets util api logger email backend
+│   │   ├── utils/                    # secrets util logger email market_gate
 │   │   └── scripts/                  # 每日流水线 shell + python 入口
 │   ├── pyproject.toml                # 可编辑安装 / 依赖声明
 │   └── docs/trend_trading_discipline.md
@@ -41,17 +41,18 @@ cd investment-qlib && $PY -m pip install -e . --no-deps
 cd investment-qlib && $PY setup.py -q develop --no-deps
 ```
 
-`pyproject.toml` 声明了运行依赖；财务数据补链路的 `tushare`/`akshare` 是可选组 `.[data]`。
+`pyproject.toml` 声明了运行依赖（qlib / pandas / numpy / lightgbm / scipy / holidays）。
+财务数据补链路已在 2026-12-02 随瘦身一并移除（原 `.[data]` 可选组的 tushare/akshare）。
 
 ## 配置凭据
 
 真实密钥**不入库**。三种方式任选，优先级从高到低：
 
-1. 环境变量：`export TUSHARE_TOKEN=... SMTP_PASSWORD=...`
+1. 环境变量：`export SMTP_PASSWORD=...`（邮件发送用；`TUSHARE_TOKEN` 随财务链路移除，已不需要）
 2. `investment-qlib/.env`（参考 `.env.example`）
 3. 仓库根 `config.ini` 的 `[secrets]` 段（参考 `config.ini.example`）
 
-`config.ini`、`.env` 均已加入 `.gitignore`；缺少 `TUSHARE_TOKEN` 时相关脚本会立即报错并提示配置位置。
+`config.ini`、`.env` 均已加入 `.gitignore`；缺少 `SMTP_PASSWORD` 时邮件环节会报错并提示配置位置（预测本身照常出结果）。
 
 ## 常用命令
 
@@ -280,13 +281,21 @@ dolt 里比本地新的几天用同一状态机续算。MA20 一律用 dolt 自�
 **幂等**：`logs/.gate_pipeline_done` 记当天日期，`logs/.gate_pipeline.lock` 做互斥。
 launchd 与 WorkBuddy 定时任务同时触发也不会重复拉数据 / 重复发邮件；后来者直接输出当天摘要。
 
+**坑：launchd 里没有 `/usr/local/bin`**。launchd 给子进程的是精简 PATH（`/usr/bin:/bin:/usr/sbin:/sbin`），
+而 docker 装在 `/usr/local/bin/docker`。`gate_precheck._docker()` 用 `subprocess.run(["docker", ...])`，
+找不到就抛 `FileNotFoundError` → 被映射成 `rc=127 "docker 命令不存在"` → `GATE_UNKNOWN`，闸门整晚判不出来；
+偏偏后半段 `run_daily_pipeline.sh` 自己 `export PATH` 了，数据更新和 predict 照样成功 ——
+表现出来就是"同一晚前半段失败、后半段成功"，很容易误判成 docker/容器坏了。
+**手动 `docker ps` 能跑 ≠ launchd 里能跑**。`run_gate_pipeline.sh` 已补 `export PATH="…:/usr/local/bin:…"`
+（与另外三个脚本一致）；写新的 launchd 脚本时记得同样补。
+
 ### 调度安排
 
 - **WorkBuddy 定时任务**「趋势策略每日预测（闸门优先）」：工作日 22:00 执行 `run_gate_pipeline.sh`，并把结果汇报到会话里。
 - **launchd**（`com.investment.trendpipeline.plist`）原本直线调用 `run_daily_pipeline.sh`（不判闸门）。
   2026-12-02 已把它改指向 `run_gate_pipeline.sh`，备份在 `.plist.bak-20261202`。
-  但当时 `launchctl bootstrap` 对任何 plist 都返回 `5: Input/output error`（连最小测试 plist 也失败），
-  **任务处于未加载状态**，需要在用户自己的终端里恢复：
+  改完后曾因 `launchctl bootstrap` 返回 `5: Input/output error` 停留在未加载状态，当晚已恢复加载，
+  22:00 正常触发（`launchctl print` 显示 `state = not running` / `last exit code = 0`）。重装或检查用：
 
   ```bash
   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.investment.trendpipeline.plist
@@ -297,16 +306,17 @@ launchd 与 WorkBuddy 定时任务同时触发也不会重复拉数据 / 重复�
 
 ## 已知限制
 
-- `TUSHARE_TOKEN` 相关的 `utils/api.py`、`scripts/dump/*` 需要 `pip install -e ".[data]"` 装 `tushare`；
-  当前 conda 环境未安装，这些脚本属于财务数据补充链路，主流程（数据更新/预测/回测/持仓）不依赖。
-- 财务数据脚本产出的 `data/fundamental/` 目录当前为空，说明该链路未在本机跑通。
+- 财务数据链路（`utils/api.py`、`scripts/dump/*`、`scripts/convert/*`）已于 2026-12-02 整体移除：
+  无任何模块 import、也无脚本调用，`data/fundamental/` 从未产出过内容。主流程（数据更新 / 预测 / 回测 / 持仓）
+  本来就不依赖它。同时移除了 `select_tech` / `select_trash` / `rebound_strategy` / `backend_score_sender` /
+  `filter_stocks` / `test.py` 等无人引用的旧代码（约 4 千行），需要时用 `git log` 找回。
 - launchd 定时为每天 22:00（`~/Library/LaunchAgents/com.investment.trendpipeline.plist`），收盘后跑，
   当天数据当天出信号。非交易日（周末 / 法定节假日）由 `is_trading_day` 短路跳过；判断不出时按交易日处理。
 - 数据更新依赖容器 `quirky_joliot` 内 `dolt fetch origin master` 从 dolthub S3 拉增量，
   境内网络偶发失败（日志里表现为 `Get "https://dolthub-chunks-prod.s3..."` 超时，重试 3 次后放弃）。
   失败时 pipeline 只跳过 predict、不动旧数据，需要时可手动重跑或给容器配代理。
 - **容器脚本补丁需手工保留**（改的是容器内 `/investment_data/dump_qlib_bin.sh`，**容器重建会丢**）。
-  一共三处，都对应"数据其实好了但脚本报错 / 脚本卡住"这类假故障：
+  一共四处，都对应"数据其实好了但脚本报错 / 脚本卡住"这类假故障：
 
   1. 结尾 `tar` 生成命令早已注释，却留着 `ls -lh ./qlib_bin.tar.gz` → 必返回非 0 → 整脚本判失败
      （备份 `.bak`）。宿主机侧另有兜底判据（日历推进到当天即算成功）。
@@ -320,10 +330,17 @@ launchd 与 WorkBuddy 定时任务同时触发也不会重复拉数据 / 重复�
      前 1 分钟内查询全返回 `table not found`，早期若干只票会漏写。补丁改成主动探活（最多等 2 分钟，
      备份 `.bak3`）。
 
-  三处补丁的可用性判断：跑完看 `calendars/day.txt` 末行是否推进到最新交易日，以及日志里
-  `error running query` 是否只在开头一小段出现（现在应该是 0 条）。
-- ST 名单（`data/source/st_info/`）的 tushare 拉取从 2026-08-26 起就没再成功过（token 失效/接口不可达，
-  脚本只 WARN 不阻塞）。影响面：新被 ST 的票不会被剔除，个股过滤的 `is_st` 判据偏旧。
+  补丁的可用性判断：跑完看 `calendars/day.txt` 末行是否推进到最新交易日，以及是否生成了新的
+  `trend_picks_*.csv`。
+- 数据更新日志里的 `error running query ... table not found: final_a_stock_eod_price` **是 WARN，不是故障**：
+  dump 脚本给 VWAP 字段按 symbol 查表，表里查不到该 symbol 就打一条，一次更新能刷出上万条
+  （2026-12-02 那次 12,361 条）。不影响 bin 产出、predict 与选股结果，**看到不用管**；
+  判断成败只看日历末行是否推进 + 是否出了推荐 csv，别拿这类告警当失败信号。
+- ST 名单（`data/source/st_info/`）**目前是弃用状态**：不再拉取更新，也不参与预测与选股，
+  最后一份快照停在 2026-08-26。所以数据更新日志末尾的
+  `[WARN] TUSHARE env not set, skip ST info fetch (is_st)` 是**预期行为**，不是故障，不用处理。
+  唯一残留：`build_base_pool.load_st_codes()` 仍会读这份冻结名单做静态剔除（约 160 只，
+  2026-08-26 口径），此后新被 ST 的票不会被剔除。要彻底关掉就跳过 `build()` 里的 `load_st_codes`。
 - 价格口径：回测全程用复权价 `$close`（qlib 账户即复权口径，内部自洽）；实盘持仓指导用真实价
   `$close/$factor`（因为你的成本价是真实现金价）。两者只在持有期内恰好除权时才有差异，
   最多影响一次止损/止盈触发时点，长期可忽略。
