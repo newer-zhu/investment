@@ -81,6 +81,8 @@ $PY -m qlib_project.scripts.gate_precheck
 # 闸门优先的每日流水线（定时任务调这个）：闸门关就跳过 9 分钟的 bin 转换
 bash src/qlib_project/scripts/run_gate_pipeline.sh           # 同一天只跑一次
 bash src/qlib_project/scripts/run_gate_pipeline.sh --force   # 强制重跑
+# 注意：这个脚本只认位置参数 --force，`FORCE=1 bash ...` 无效（脚本内部会把 FORCE 重置成 0），
+#       会直接走"今日已执行过"分支退出。`FORCE=1` 那套只对 run_daily_pipeline.sh 有效。
 
 # 持仓与操作指导
 $PY -m qlib_project.strategy.position_manager --mode=status
