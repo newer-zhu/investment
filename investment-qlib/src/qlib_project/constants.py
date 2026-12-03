@@ -1,7 +1,5 @@
 from pathlib import Path
 
-from qlib_project.utils.secrets import get_secret
-
 PROJECT_ROOT = Path(__file__).resolve().parents[2]   # investment-qlib/
 REPO_ROOT = PROJECT_ROOT.parent                       # investment/ (repo root)
 
@@ -9,14 +7,10 @@ REPO_ROOT = PROJECT_ROOT.parent                       # investment/ (repo root)
 CONFIG_PATH = REPO_ROOT / "config.ini"
 
 # ================== 数据根路径 ==================
-SOURCE_PATH = PROJECT_ROOT / "data"
-# 量价数据路径
+# 量价数据路径 (注意: 这是 qlib bin 格式的导出目录, 不是 dolt 原始库)
 DATA_PATH = PROJECT_ROOT / "data" / "source" / "qlib_bin"
-FINANCE_PATH = PROJECT_ROOT / "data" / "source" / "finance"
 
 # ================== 股票池文件 ==================
-FILTERED_POOL = DATA_PATH / "instruments" / "my_filtered_pool.txt"
-TRASH_POOL = DATA_PATH / "instruments" / "my_trash_pool.txt"
 # 基础池: 仅主板+行业过滤（不含动态量价过滤），用于滚动训练的每周刷新
 BASE_POOL = DATA_PATH / "instruments" / "my_base_pool.txt"
 TREND_POOL = DATA_PATH / "instruments" / "my_trend_pool.txt"
@@ -24,21 +18,12 @@ TREND_POOL = DATA_PATH / "instruments" / "my_trend_pool.txt"
 # ================== 模型存储 ==================
 MODELS_DIR = PROJECT_ROOT / "data" / "models"
 TREND_MODEL_DIR = MODELS_DIR / "trend"
-REBOUND_MODEL_DIR = MODELS_DIR / "rebound"
 
-# 趋势策略
-TREND_MODEL_FILE = TREND_MODEL_DIR / "lgb_trend_model.pkl"
-TREND_FEATURE_FILE = TREND_MODEL_DIR / "trend_refined_features.json"
+# 趋势策略: 滚动重训的模型不落这份固定文件, 只有信号文件是长期复用/增量的
 TREND_SIGNAL_FILE = TREND_MODEL_DIR / "lgb_trend_pred.pkl"
-
-# 反弹策略
-REBOUND_MODEL_FILE = REBOUND_MODEL_DIR / "lgb_rebound_model.pkl"
-REBOUND_FEATURE_FILE = REBOUND_MODEL_DIR / "rebound_refined_features.json"
-REBOUND_SIGNAL_FILE = REBOUND_MODEL_DIR / "lgb_rebound_pred.pkl"
 
 # ================== 预测结果输出 ==================
 TREND_PREDICTIONS_DIR = PROJECT_ROOT / "data" / "trend_predictions"
-REBOUND_PREDICTIONS_DIR = PROJECT_ROOT / "data" / "rebound_predictions"
 # 回测绩效摘要 (backtest_trend.py 生成, 存档用)
 TREND_BACKTEST_SUMMARY = PROJECT_ROOT / "logs" / "trend_backtest_summary.json"
 
@@ -92,10 +77,8 @@ TREND_POSITIONS_FILE = PROJECT_ROOT / "data" / "positions" / "trend_positions.js
 # 用几只高流动性标的判断"某交易日行情是否已入库"; 实盘预测与流水线共用同一组, 避免两边判断不一致。
 PROBE_CODES = ["SH600000", "SZ000001", "SH601318", "SZ000858", "SH600036"]
 
-# ================== API Token ==================
-# 不再硬编码: 取 环境变量 TUSHARE_TOKEN / investment-qlib/.env / config.ini[secrets]
-# 缺失时为空字符串, 由调用方 require_secret("TUSHARE_TOKEN") 报错。
-TUSHARE_TOKEN = get_secret("TUSHARE_TOKEN")
+# 注: 原 TUSHARE_TOKEN 常量已移除 —— ST 名单不再拉取更新(冻结在 2026-08-26 快照),
+# 项目内已无调用方。若将来恢复 tushare 相关脚本, 用 utils.secrets.get_secret("TUSHARE_TOKEN")。
 
 TECH_KEYWORDS = [
     # 1. 硬科技（半导体、先进制造与材料）

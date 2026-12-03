@@ -1,7 +1,7 @@
 # Investment — A 股量化投研（Qlib 趋势策略）
 
 基于 Microsoft Qlib 的日频趋势跟踪策略：每周重筛股票池、每周滚动重训 LightGBM、每日生成买入候选，
-并通过 CSV / 邮件 / 后端接口交付，同时给出实盘持仓的"明日操作指导"。
+通过 CSV / 邮件交付，同时给出实盘持仓的"明日操作指导"。
 
 > 回测、实盘预测、持仓管理共用 `constants.TREND_RULES` 一套规则，禁止各处分叉。
 
@@ -12,7 +12,7 @@ investment/
 ├── investment-qlib/                  # 主项目
 │   ├── data/                         # 数据与产物 (git 忽略)
 │   │   ├── source/qlib_bin/          # Qlib provider: calendars / features / instruments
-│   │   ├── models/trend/             # 模型与信号 pkl
+│   │   ├── models/trend/             # 信号 pkl (lgb_trend_pred, 增量维护, 回测与实盘共用)
 │   │   ├── trend_predictions/        # 每日推荐 csv
 │   │   └── positions/                # 实盘持仓 json
 │   ├── src/qlib_project/
@@ -41,8 +41,11 @@ cd investment-qlib && $PY -m pip install -e . --no-deps
 cd investment-qlib && $PY setup.py -q develop --no-deps
 ```
 
-`pyproject.toml` 声明了运行依赖（qlib / pandas / numpy / lightgbm / scipy / holidays）。
+`pyproject.toml` 声明了运行依赖（qlib / pandas / numpy / lightgbm / scipy / holidays / python-dateutil）。
 财务数据补链路已在 2026-12-02 随瘦身一并移除（原 `.[data]` 可选组的 tushare/akshare）。
+**注意 akshare 不是依赖**：`utils/util.py` 曾顶层 `import akshare` 却只为一个无调用方的
+`get_prev_trade_date()` 服务，2026-12-03 已连同该函数一并删除 —— 干净环境缺 akshare 不会再
+在 import 阶段崩掉（已用屏蔽 akshare 的解释器验证过整条导入链）。
 
 ## 配置凭据
 
@@ -89,9 +92,10 @@ $PY -m qlib_project.strategy.position_manager --mode=status
 $PY -m qlib_project.strategy.position_manager --mode=buy --code SZ002156 --shares 500 --price 12.34
 ```
 
-每日流水线由 launchd 触发（每天 **22:00**）：`run_daily_pipeline.sh` → 非交易日短路 → 数据更新 →
-[周一刷新基础池] → 预测，日志在 `investment-qlib/logs/`。需要强制跑（周末/节假日补数据）用
-`FORCE=1 /bin/zsh src/qlib_project/scripts/run_daily_pipeline.sh`。
+每日流水线由定时任务在每天 **22:00** 触发（WorkBuddy 定时任务 / launchd 两者都指向同一个入口）：
+`run_gate_pipeline.sh` → 非交易日短路 → 闸门预检 → 闸门开才做数据更新 → [周一刷新基础池] → 预测，
+日志在 `investment-qlib/logs/`。需要跳过闸门判断直接补数据/补预测，用
+`FORCE=1 /bin/zsh src/qlib_project/scripts/run_daily_pipeline.sh`（这是不带闸门的底层脚本）。
 
 ## 策略规则（回测与实盘同源）
 
@@ -338,11 +342,16 @@ launchd 与 WorkBuddy 定时任务同时触发也不会重复拉数据 / 重复�
   dump 脚本给 VWAP 字段按 symbol 查表，表里查不到该 symbol 就打一条，一次更新能刷出上万条
   （2026-12-02 那次 12,361 条）。不影响 bin 产出、predict 与选股结果，**看到不用管**；
   判断成败只看日历末行是否推进 + 是否出了推荐 csv，别拿这类告警当失败信号。
-- ST 名单（`data/source/st_info/`）**目前是弃用状态**：不再拉取更新，也不参与预测与选股，
-  最后一份快照停在 2026-08-26。所以数据更新日志末尾的
-  `[WARN] TUSHARE env not set, skip ST info fetch (is_st)` 是**预期行为**，不是故障，不用处理。
-  唯一残留：`build_base_pool.load_st_codes()` 仍会读这份冻结名单做静态剔除（约 160 只，
-  2026-08-26 口径），此后新被 ST 的票不会被剔除。要彻底关掉就跳过 `build()` 里的 `load_st_codes`。
+- ST 名单：**已停止更新，但不是"完全不参与"**——这点容易误读，说清楚它的实际作用范围。
+  - **唯一影响面是"基础池构建"**。`build_base_pool` 剔除 ST 靠两处判据：名称含 `ST` / `退`
+    （读 `data/cache/stock_basic.csv`，快照停在 **2026-08-13**），以及 `load_st_codes()`
+    读 `data/source/st_info/` 的冻结名单（快照停在 **2026-08-26**）。两份都是静态快照，
+    所以**此后新被 ST 的票不会被剔除**，仍会进基础池、参与训练与选股。
+  - **预测、闸门判定、下单过滤都不读 ST 名单**；`is_st` 字段在代码里没有任何下游消费者。
+  - 所以数据更新日志末尾的 `[WARN] TUSHARE env not set, skip ST info fetch (is_st)` 是
+    **预期行为**，不是故障，不用处理。
+  - 想恢复动态剔除：要么把 `stock_basic.csv` 和 `st_info/*.csv` 刷新到最新，要么在
+    `build()` 里跳过 `load_st_codes`（承认这层过滤已名存实亡）。
 - 价格口径：回测全程用复权价 `$close`（qlib 账户即复权口径，内部自洽）；实盘持仓指导用真实价
   `$close/$factor`（因为你的成本价是真实现金价）。两者只在持有期内恰好除权时才有差异，
   最多影响一次止损/止盈触发时点，长期可忽略。
