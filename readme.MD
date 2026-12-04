@@ -124,6 +124,14 @@ $PY -m qlib_project.strategy.position_manager --mode=buy --code SZ002156 --share
 $PY -m qlib_project.strategy.position_manager --mode=sell --code SZ002156 --shares 500 --price 11.20 --date 2026-11-05
 ```
 
+平仓记录写全 `shares / amount / pnl / pnl_pct / reason / partial`，所以 `--mode=status` 末尾会直接
+列出已实现盈亏（累计金额 + 胜率 + 最近 5 笔），不需要回看建仓时买了多少股。
+
+- **卖超会被裁到实际持仓**并打印 `[WARN]`，避免凭空造出已实现金额。
+- **部分卖出**（`shares` 小于持仓）也会留一条 `partial: true` 记录，保住已实现金额；
+  但它**不触发冷却期** —— 底仓还在，不属于止损离场，且该票已被持仓列表挡在候选之外。
+- 早期记录若没有 `shares` 字段，汇总会跳过并在末尾提示条数，不会算错总额。
+
 ## 回测区间怎么选
 
 **先说成本**：回测本身不慢 —— 信号已存在时约 **0.4~0.6 秒/交易日**（109 个交易日 ≈ 1 分钟）。

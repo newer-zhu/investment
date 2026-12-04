@@ -76,32 +76,85 @@ def sell_holding(code, shares, price, date_str, reason=None):
 
     reason 决定是否进入"止损冷却期"(与回测一致: 仅 止损/趋势破坏 触发 3 日内禁买)。
     未传时按盈亏/持有天数自动推断, 避免用户漏填导致冷却失效。
+
+    平仓记录一律写全 shares / amount / pnl / pnl_pct, 让已实现盈亏能从账本自证,
+    不必再回看建仓时的股数。部分卖出也会留一条(partial=True), 不丢已实现金额,
+    但**不触发冷却期** —— 底仓还在, 不属于"止损离场", 且该票已被 held_codes 挡住。
     """
     holdings = load_holdings()
     code = code.upper()
     for h in holdings:
         if h["code"] == code:
+            held = int(h.get("shares") or 0)
+            sold = int(shares) if shares else held
+            if sold <= 0:
+                print(f"[WARN] {code} 卖出股数 {sold} 非法, 忽略")
+                return None
+            if sold > held:
+                # 写多了会凭空造出已实现盈亏, 必须裁到实际持仓
+                print(f"[WARN] {code} 卖出 {sold} 股 > 持仓 {held} 股, 按 {held} 股记账")
+                sold = held
             if reason is None:
                 reason = _infer_exit_reason(h, price, date_str)
-            h["shares"] -= shares
+
+            entry_px = float(h.get("entry_price") or 0)
+            exit_px = float(price)
+            pnl_amount = round((exit_px - entry_px) * sold, 2)
+            pnl_pct = round(exit_px / entry_px - 1, 6) if entry_px else None
+            h["shares"] = held - sold
+            remain = max(h["shares"], 0)
+
             closed = load_closed()
-            if h["shares"] <= 0:
-                out = dict(h)
+            closed.append({
+                "code": code,
+                "entry_date": h.get("entry_date"),
+                "entry_price": entry_px,
+                "shares": sold,
+                "exit_date": date_str,
+                "exit_price": exit_px,
+                "amount": round(exit_px * sold, 2),
+                "pnl": pnl_amount,
+                "pnl_pct": pnl_pct,
+                "reason": reason,
+                "partial": remain > 0,
+            })
+            closed = closed[-300:]              # 只留最近 300 条, 防文件膨胀
+            if remain <= 0:
                 holdings.remove(h)
-                closed.append({
-                    "code": code,
-                    "entry_date": h.get("entry_date"),
-                    "entry_price": h.get("entry_price"),
-                    "exit_date": date_str,
-                    "exit_price": float(price),
-                    "reason": reason,
-                })
-                closed = closed[-300:]          # 只留最近 300 条, 防文件膨胀
-            else:
-                out = dict(h)
             save_holdings(holdings, date_str, closed)
-            return out
+            return {
+                "code": code,
+                "sold_shares": sold,
+                "remain_shares": remain,
+                "exit_price": exit_px,
+                "pnl": pnl_amount,
+                "pnl_pct": pnl_pct,
+                "reason": reason,
+            }
     return None
+
+
+def _closed_stats(closed=None):
+    """已实现盈亏汇总 (按条累计, 跳过缺 shares 的历史记录)。"""
+    closed = load_closed() if closed is None else closed
+    rows, total, wins = [], 0.0, 0
+    for c in closed:
+        sh = c.get("shares")
+        if not sh:
+            continue                        # 旧记录没股数, 无法算金额
+        pnl = c.get("pnl")
+        if pnl is None:
+            pnl = (float(c["exit_price"]) - float(c["entry_price"])) * int(sh)
+        total += pnl
+        wins += int(pnl > 0)
+        rows.append((c, pnl))
+    return {
+        "n": len(rows),
+        "total_pnl": round(total, 2),
+        "win_rate": (wins / len(rows)) if rows else None,
+        "rows": rows,
+        "skipped": len(closed) - len(rows),
+    }
 
 
 def _infer_exit_reason(h, price, date_str, rules=None):
@@ -178,6 +231,8 @@ def _cooldown_blocked(asof_ts, rules, closed=None):
     for c in (closed if closed is not None else load_closed()):
         if c.get("reason") not in ("止损", "趋势破坏"):
             continue
+        if c.get("partial"):
+            continue        # 部分卖出=减仓, 底仓还在, 不该禁买
         try:
             if (pd.Timestamp(asof_ts) - pd.Timestamp(c["exit_date"])).days <= days:
                 blocked.add(str(c["code"]).upper())
@@ -359,8 +414,12 @@ def main():
             print("sell 需要 --code --shares --price"); return
         out = sell_holding(args.code, args.shares, args.price, args.date, reason=args.reason)
         if out:
-            print(f"已卖出 {args.code.upper()} {args.shares}股 @{args.price}"
-                  + (f" ({args.reason})" if args.reason else ""))
+            pnl_s = f"{out['pnl']:+,.2f} 元 ({out['pnl_pct']:+.2%})"
+            print(f"已卖出 {out['code']} {out['sold_shares']}股 @{out['exit_price']}"
+                  + (f" ({out['reason']})" if out["reason"] else "")
+                  + f"  已实现 {pnl_s}")
+            if out["remain_shares"] > 0:
+                print(f"  仍有底仓 {out['remain_shares']} 股 (未清仓, 不进冷却期)")
         else:
             print(f"未找到持仓 {args.code}")
         return
@@ -386,6 +445,19 @@ def main():
         print(f"明日可买入候选 ({len(g['buy_codes'])}): {', '.join(g['buy_codes'])}")
     else:
         print("明日无可买入候选 (大盘风控或过滤无合格)")
+
+    # --- 已实现盈亏 (来自 closed, 与持仓浮动分开看) ---
+    st = _closed_stats()
+    if st["n"]:
+        wr = f"{st['win_rate']:.0%}" if st["win_rate"] is not None else "N/A"
+        print(f"\n已平仓 {st['n']} 笔 | 累计已实现 {st['total_pnl']:+,.2f} 元 | 胜率 {wr}")
+        for c, pnl in st["rows"][-5:]:
+            print(f"  {str(c['exit_date'])[:10]} {c['code']} {c['shares']}股 "
+                  f"{c['entry_price']}→{c['exit_price']} {pnl:+,.2f} 元 "
+                  f"({(c.get('pnl_pct') if c.get('pnl_pct') is not None else 0):+.2%}) "
+                  f"{c.get('reason', '')}")
+        if st["skipped"]:
+            print(f"  (另有 {st['skipped']} 条旧记录无股数, 未计入金额)")
 
 
 if __name__ == "__main__":
