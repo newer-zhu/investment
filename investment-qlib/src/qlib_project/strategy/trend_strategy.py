@@ -65,11 +65,13 @@ def _features_single_day(codes, fields, trade_date, names):
     return df.set_index("instrument")[names]
 
 
-def apply_trend_buy_filter(scores, asof_date, topk=2, min_price=1.0, vol_ratio_max=1.5):
+def apply_trend_buy_filter(scores, asof_date, topk=2, min_price=1.0, vol_ratio_max=1.5,
+                           max_bias_20d=None):
     """回测/实盘共用的趋势买入过滤 (单一事实来源, 与 backtest_trend 的买入门完全一致)。
 
     scores: 当日信号 (Series 或含 'score' 列的 DataFrame), index 为 instrument。
     asof_date: 决策基准日 (用该日收盘价做过滤, 无前视)。
+    max_bias_20d: 买入端 bias_20d 上界, 超过则剔除(None = 不限)。用于砍掉"涨太多才追"的票。
     返回: (topk_result, n_candidates)。
       - topk_result: 已按 score 降序截取 topk 的 DataFrame, 含
         score/bias_5d/bias_20d/close_price/vol_ratio/ret_real
@@ -110,6 +112,11 @@ def apply_trend_buy_filter(scores, asof_date, topk=2, min_price=1.0, vol_ratio_m
     ].copy()
     if candidates.empty:
         return candidates, 0
+
+    # --- 偏离度上界: bias_20d 过高 = 已涨过头才追, 直接剔除(不参与后续排序) ---
+    # 注意放在 n_candidates 统计之后: 候选数仍反映"质量门通过数", 便于观察上界吃掉多少票。
+    if max_bias_20d is not None:
+        candidates = candidates[candidates["bias_20d"] <= max_bias_20d].copy()
 
     # --- 趋势门: 5日乖离顶部分位 + 决策日仍收涨(动量未断) ---
     top_q = candidates["bias_5d"].quantile(0.70)
@@ -678,7 +685,8 @@ def predict_day(date_str, stock_pool_path, data_path, hold_days=None, topk=None,
 
     result, n_candidates = apply_trend_buy_filter(
         day_scores, asof_date=asof_date, topk=topk,
-        min_price=min_price, vol_ratio_max=vol_ratio_max)
+        min_price=min_price, vol_ratio_max=vol_ratio_max,
+        max_bias_20d=TREND_RULES.get("buy_max_bias_20d"))
     if result.empty:
         print("❌ 过滤后无候选 (当日无符合条件的趋势股), 仅发送操作指导")
         _send_trend_report_email(pick_date, None, n_candidates, guidance)
