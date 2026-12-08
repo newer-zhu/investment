@@ -31,6 +31,9 @@
   `if __name__ == "__main__":` 保护，不能用 `python - <<PY`（会 `<stdin>` FileNotFoundError）。
 - **回测必须用面板预取**（`_build_feature_panel`），逐日 `D.features` 会让全年回测从分钟级变小时级。
 - **`roll_train` 是整文件覆盖**：补信号只能用 `--mode roll --append`，直接重跑会冲掉历史 pkl。
+- **信号库现在有两个写入者**：`roll_train`（覆盖/`--append`）与 `predict_day`
+  （每次训练后 `append_signal_history` 增量 merge，原子写）。熔断 `model_breaker` 与 IC
+  研究都读这个 pkl，所以闸门连关数周也不会停更。手动改它之前先确认没有 predict 在跑。
 - **冒烟测试会真发邮件**：`ts.send_email` 打桩无效（邮件模块内部直接引用），测试前换收件人或停用。
 - **规则单一事实源**：全部参数在 `src/qlib_project/constants.py::TREND_RULES`，回测 / 实盘 /
   持仓三处共用，**禁止各处分叉**。

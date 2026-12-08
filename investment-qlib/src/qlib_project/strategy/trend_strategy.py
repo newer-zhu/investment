@@ -66,12 +66,15 @@ def _features_single_day(codes, fields, trade_date, names):
 
 
 def apply_trend_buy_filter(scores, asof_date, topk=2, min_price=1.0, vol_ratio_max=1.5,
-                           max_bias_20d=None):
+                           max_bias_20d=None, max_cum5=None):
     """回测/实盘共用的趋势买入过滤 (单一事实来源, 与 backtest_trend 的买入门完全一致)。
 
     scores: 当日信号 (Series 或含 'score' 列的 DataFrame), index 为 instrument。
     asof_date: 决策基准日 (用该日收盘价做过滤, 无前视)。
     max_bias_20d: 买入端 bias_20d 上界, 超过则剔除(None = 不限)。用于砍掉"涨太多才追"的票。
+    max_cum5: 买入端"近5日累计涨幅"上界, 超过则剔除(None = 不限, 默认关闭)。
+              默认关闭是实测结论而非遗漏: 该子集 5 日收益仍为正期望(+2.1~2.3%),
+              硬拦等于砍掉正期望交易, 且组合回测会变差(见 constants 注释)。
     返回: (topk_result, n_candidates)。
       - topk_result: 已按 score 降序截取 topk 的 DataFrame, 含
         score/bias_5d/bias_20d/close_price/vol_ratio/ret_real
@@ -82,26 +85,40 @@ def apply_trend_buy_filter(scores, asof_date, topk=2, min_price=1.0, vol_ratio_m
         scores = scores.copy()
         scores.index = scores.index.get_level_values(-1)
     instruments = list(scores.index)
-    feats = _features_single_day(
-        instruments,
-        [
-            "$close / Mean($close, 5) - 1",
-            "$close / Mean($close, 20) - 1",
-            "$close",
-            "$amount / Mean($amount, 5)",
-            "($close / Ref($close, 1)) * (Ref($factor, 1) / $factor) - 1",
-        ],
-        asof_date,
-        ["bias_5d", "bias_20d", "close_price", "vol_ratio", "ret_real"],
-    )
+    # cum5 只在开关打开时才查: 默认关闭时取数字段与旧版完全一致, 生产路径零额外开销
+    fields = [
+        "$close / Mean($close, 5) - 1",
+        "$close / Mean($close, 20) - 1",
+        "$close",
+        "$amount / Mean($amount, 5)",
+        "($close / Ref($close, 1)) * (Ref($factor, 1) / $factor) - 1",
+    ]
+    names = ["bias_5d", "bias_20d", "close_price", "vol_ratio", "ret_real"]
+    if max_cum5 is not None:
+        fields.append("$close / Ref($close, 5) - 1")
+        names.append("cum5")
+    feats = _features_single_day(instruments, fields, asof_date, names)
     if feats.empty:
-        return pd.DataFrame(columns=["score", "bias_5d", "bias_20d",
-                                     "close_price", "vol_ratio", "ret_real"]), 0
+        return pd.DataFrame(columns=["score"] + names), 0
     sc = scores["score"] if isinstance(scores, pd.DataFrame) else scores.rename("score")
     combined = pd.DataFrame({"score": sc}).join(feats, how="inner")
     if combined.empty:
         return combined, 0
+    return _apply_filter_rules(combined, topk=topk, min_price=min_price,
+                               vol_ratio_max=vol_ratio_max,
+                               max_bias_20d=max_bias_20d, max_cum5=max_cum5)
 
+
+def _apply_filter_rules(combined, topk=2, min_price=1.0, vol_ratio_max=1.5,
+                        max_bias_20d=None, max_cum5=None):
+    """六道买入门的纯函数实现（已 join 好score与特征），供实盘过滤与熔断共用。
+
+    抽出来的原因是 model_breaker 需要复用同一套门来复现"实际会买什么票"，
+    若各写一份必然会漂移 —— 熔断测的就不是生产逻辑了。
+    combined 必须含列: score/bias_5d/bias_20d/close_price/vol_ratio/ret_real
+    (max_cum5 开启时还需 cum5)。
+    返回: (safe_topk, n_candidates)
+    """
     # --- 质量门: 价格下限 / 量比 / 剔除当日涨停(买不进) ---
     lim = combined.index.map(_limit_up_threshold)
     lim = pd.Series(lim.values, index=combined.index)
@@ -117,6 +134,13 @@ def apply_trend_buy_filter(scores, asof_date, topk=2, min_price=1.0, vol_ratio_m
     # 注意放在 n_candidates 统计之后: 候选数仍反映"质量门通过数", 便于观察上界吃掉多少票。
     if max_bias_20d is not None:
         candidates = candidates[candidates["bias_20d"] <= max_bias_20d].copy()
+
+    # --- 近5日累计涨幅上界 (实验开关, 默认关闭): 拦"急涨后接力"的票 ---
+    # 放在趋势门之前: 若先过趋势门, 被砍的恰好是高 bias_5d 的那批, 会低估门槛影响。
+    if max_cum5 is not None:
+        candidates = candidates[candidates["cum5"] <= max_cum5].copy()
+        if candidates.empty:
+            return candidates, 0
 
     # --- 趋势门: 5日乖离顶部分位 + 决策日仍收涨(动量未断) ---
     top_q = candidates["bias_5d"].quantile(0.70)
@@ -531,7 +555,7 @@ def roll_train(test_start, test_end, stock_pool_path, data_path, hold_days=5, ap
 
 
 # ================== 邮件发送 ==================
-def _send_trend_report_email(pick_date, result, n_candidates, guidance):
+def _send_trend_report_email(pick_date, result, n_candidates, guidance, breaker_note=None):
     """发送趋势策略邮件报告 (含明日操作指导)。result 可为 None (仅指导邮件)。"""
     try:
         print(f"🔍 配置文件路径: {CONFIG_PATH}")
@@ -546,7 +570,8 @@ def _send_trend_report_email(pick_date, result, n_candidates, guidance):
         print(f"📧 邮件配置 - 发件人: {FROM_EMAIL}")
         print(f"📧 邮件配置 - 收件人: {TO_EMAILS}")
 
-        html_body = generate_trend_report_html(pick_date, result, n_candidates, guidance)
+        html_body = generate_trend_report_html(pick_date, result, n_candidates, guidance,
+                                               breaker_note=breaker_note)
         subject = f"📈 趋势跟踪策略报告 - {pick_date}"
 
         for to_email in TO_EMAILS:
@@ -566,6 +591,44 @@ def _send_trend_report_email(pick_date, result, n_candidates, guidance):
 
 
 # ================== 实盘单日预测 ==================
+def append_signal_history(pred, signal_file=None):
+    """把当周信号增量并入信号库 TREND_SIGNAL_FILE。
+
+    为什么需要: predict_day 的 _run_week_cycle 每次现算当周信号但不落盘, 导致
+    信号库只在有人手动跑 roll_train 时才增长 —— 闸门连关数周(如 2026-08-27~12-03)
+    后信号库就停在旧日期, 模型失效熔断/IC 研究都会拿到过期数据。
+
+    去重与 roll_train 一致: 重叠日期以本次新算的为准(keep='last'), 窗口外原样保留。
+    原子写: 先写 .tmp 再 os.replace, 避免中断时留下半截 pkl。
+    """
+    import os
+
+    target = Path(signal_file) if signal_file else TREND_SIGNAL_FILE
+    if pred is None or len(pred) == 0:
+        return 0
+    new = pred.to_frame("score") if isinstance(pred, pd.Series) else pred.copy()
+    new.index.names = ["datetime", "instrument"]
+    old = pd.DataFrame()
+    if target.exists():
+        try:
+            old = pd.read_pickle(target)
+            if isinstance(old, pd.Series):
+                old = old.to_frame("score")
+            old.index.names = ["datetime", "instrument"]
+        except Exception as e:
+            print(f"⚠️ 旧信号文件读取失败({e}), 本次跳过增量写入以保护原文件")
+            return 0
+    before = len(old)
+    merged = pd.concat([old, new]) if len(old) else new
+    merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+    tmp = target.with_suffix(".pkl.tmp")
+    merged.to_pickle(str(tmp))
+    os.replace(tmp, target)
+    added = len(merged) - before
+    print(f"💾 信号库增量更新: {before} → {len(merged)} 条 (新增/覆盖 {added:+d})")
+    return added
+
+
 def predict_day(date_str, stock_pool_path, data_path, hold_days=None, topk=None,
                 use_market_filter=None, min_price=None, vol_ratio_max=None):
     """实盘单日推荐: 与 roll 回测同一逻辑 (当周重训 + 每周重筛池 + 回测同款过滤)。
@@ -669,6 +732,32 @@ def predict_day(date_str, stock_pool_path, data_path, hold_days=None, topk=None,
         print("❌ 当周无有效训练/预测窗口 (数据不足)")
         return None
     pred = cycle["pred"]
+    # 增量补信号库: 熔断与 IC 研究都依赖它, 不能只在手动 roll_train 时才长
+    append_signal_history(pred)
+
+    # 必须在更新信号库后再评估: block 期间仍需滚动生成/追加信号,
+    # 否则历史指标无法随新收益成熟而更新, 自动解除条件也永远不会到来。
+    _bmode = str(TREND_RULES.get("model_breaker_mode", "warn")).lower()
+    breaker_note = None
+    _brk = None
+    if _bmode != "off":
+        from qlib_project.strategy.model_breaker import (
+            compute_model_breaker, format_breaker_line)
+        _brk = compute_model_breaker(asof_date, topk=topk)
+        breaker_note = format_breaker_line(_brk)
+        print("\n" + breaker_note)
+    else:
+        breaker_note = "模型状态监控已关闭 (model_breaker_mode=off)"
+
+    if _bmode == "block" and _brk and _brk.get("triggered"):
+        guidance = build_daily_guidance(asof_date=asof_date, market_ok=market_ok,
+                                        buy_result=None, buy_paused=True)
+        print("⛔ 模型失效熔断触发 → 暂停买入 (闸门虽开, 但模型近月无正期望;"
+              " 与回测口径一致, 不清仓)")
+        _send_trend_report_email(pick_date, None, 0, guidance,
+                                 breaker_note=breaker_note)
+        return None
+
     print(f"  🎯 当周趋势池: {len(cycle['cycle_pool'])} 只 "
           f"(锚定周 {cycle['ws']}~{cycle['we']}, "
           f"基准 {pd.Timestamp(cycle['as_of_date']).date()})")
@@ -686,10 +775,12 @@ def predict_day(date_str, stock_pool_path, data_path, hold_days=None, topk=None,
     result, n_candidates = apply_trend_buy_filter(
         day_scores, asof_date=asof_date, topk=topk,
         min_price=min_price, vol_ratio_max=vol_ratio_max,
-        max_bias_20d=TREND_RULES.get("buy_max_bias_20d"))
+        max_bias_20d=TREND_RULES.get("buy_max_bias_20d"),
+        max_cum5=TREND_RULES.get("buy_max_cum5"))
     if result.empty:
         print("❌ 过滤后无候选 (当日无符合条件的趋势股), 仅发送操作指导")
-        _send_trend_report_email(pick_date, None, n_candidates, guidance)
+        _send_trend_report_email(pick_date, None, n_candidates, guidance,
+                                 breaker_note=breaker_note)
         return None
 
     result = result.copy()
@@ -713,8 +804,9 @@ def predict_day(date_str, stock_pool_path, data_path, hold_days=None, topk=None,
     _out.to_csv(out_csv)
     print(f"\n💾 已保存至: {out_csv} (可执行 {int(_out['actionable'].sum())}/{len(_out)} 只)")
 
-    # 发送邮件报告 (含明日操作指导)
-    _send_trend_report_email(pick_date, result, n_candidates, guidance)
+    # 发送邮件报告 (含明日操作指导 + 模型状态)
+    _send_trend_report_email(pick_date, result, n_candidates, guidance,
+                             breaker_note=breaker_note)
 
     return result
 

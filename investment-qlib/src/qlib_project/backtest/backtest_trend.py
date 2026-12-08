@@ -157,7 +157,7 @@ class TrendBacktestStrategy(BaseStrategy):
                  stop_loss=-0.08, take_profit=0.10, trend_exit=True,
                  min_price=1.0, signal_max_age=10, use_market_filter=False,
                  vol_ratio_max=1.5, trend_break_min_hold=2,
-                 max_bias_20d=None,
+                 max_bias_20d=None, max_cum5=None,
                  market_exit=True, trend_exit_ma=10, trend_exit_buffer=0.01,
                  market_gate_buffer=0.0, market_gate_confirm=1,
                  gate_slots=None,
@@ -174,6 +174,7 @@ class TrendBacktestStrategy(BaseStrategy):
         self.use_market_filter = use_market_filter
         self.vol_ratio_max = vol_ratio_max
         self.max_bias_20d = max_bias_20d              # 买入端 bias_20d 上界(None=不限)
+        self.max_cum5 = max_cum5                      # 买入端 近5日累计涨幅上界(None=不限, 默认关闭)
         self.trend_break_min_hold = trend_break_min_hold  # 趋势破坏退出的最短持有天数
         self.market_exit = market_exit                    # 大盘<MA20 时全仓离场
         self.trend_exit_ma = trend_exit_ma                # 趋势破坏均线周期(5/10)
@@ -505,6 +506,7 @@ class TrendBacktestStrategy(BaseStrategy):
             sc, asof_date=asof_date, topk=self.topk,
             min_price=self.min_price, vol_ratio_max=self.vol_ratio_max,
             max_bias_20d=self.max_bias_20d,
+            max_cum5=self.max_cum5,
         )
         if safe.empty:
             return TradeDecisionWO(order_list, self)
@@ -590,6 +592,9 @@ def main():
     parser.add_argument("--max-bias-20d", type=float, default=TREND_RULES.get("buy_max_bias_20d"),
                         help="买入端 bias_20d 上界(0.30=偏离20日均线超30%%不买); "
                              "传 -1 表示关闭(等价于旧行为), 默认取 TREND_RULES.buy_max_bias_20d")
+    parser.add_argument("--max-cum5", type=float, default=TREND_RULES.get("buy_max_cum5"),
+                        help="买入端'近5日累计涨幅'上界(0.20=近5日涨超20%%不买); "
+                             "传 -1 表示关闭。默认取 TREND_RULES.buy_max_cum5 (默认 None=关闭)")
     parser.add_argument("--no-panel-cache", action="store_true",
                         help="关闭特征面板预取, 退回逐日查库(慢很多, 仅用于核对两种取数结果是否一致)")
     args = parser.parse_args()
@@ -677,6 +682,8 @@ def main():
             # -1 → None: 关闭上界, 便于对照旧行为
             "max_bias_20d": (None if args.max_bias_20d is not None and args.max_bias_20d < 0
                              else args.max_bias_20d),
+            "max_cum5": (None if args.max_cum5 is not None and args.max_cum5 < 0
+                         else args.max_cum5),
         },
     }
     executor_config = {
@@ -811,6 +818,7 @@ def main():
             "market_gate_confirm": args.gate_confirm,
             "gate_slots": args.gate_slots,
             "max_bias_20d": args.max_bias_20d,
+            "max_cum5": args.max_cum5,
         },
         "stats": {
             "cum_return": float(total - 1),

@@ -83,11 +83,13 @@ def _render_operation_guidance(g) -> str:
 
 
 def generate_trend_report_html(pool_date: str, result: pd.DataFrame, total_candidates: int,
-                               operation_guidance: dict = None) -> str:
+                               operation_guidance: dict = None,
+                               breaker_note: str = None) -> str:
     """
     生成趋势跟踪策略报告 HTML
     operation_guidance: 可选, 仓位管理生成的"明日操作指导" (position_manager.build_daily_guidance)。
     result: 今日买入候选; 可为 None(仅发送操作指导邮件)。
+    breaker_note: 可选, 模型失效熔断的一行状态描述 (model_breaker.format_breaker_line)。
     """
     if result is None or result.empty:
         result = pd.DataFrame(
@@ -100,6 +102,10 @@ def generate_trend_report_html(pool_date: str, result: pd.DataFrame, total_candi
     num_selected = len(result)
     select_ratio = f"{(num_selected / total_candidates * 100):.1f}%" if total_candidates else "-"
     operation_html = _render_operation_guidance(operation_guidance)
+    breaker_html = (
+        f'<div class="strategy-info"><h3>🧯 模型状态监控</h3>'
+        f'<p>{breaker_note}</p></div>' if breaker_note else ""
+    )
 
     # 格式化表格
     display_cols = ['instrument', 'score', 'bias_5d', 'bias_20d', 'vol_ratio']
@@ -318,6 +324,8 @@ def generate_trend_report_html(pool_date: str, result: pd.DataFrame, total_candi
         </div>
 
         {operation_html}
+
+        {breaker_html}
 
         <div class="table-container">
             <table>
