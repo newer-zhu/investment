@@ -23,7 +23,9 @@ investment/
 │   │   ├── utils/                    # secrets util logger email market_gate
 │   │   └── scripts/                  # 每日流水线 shell + python 入口
 │   ├── pyproject.toml                # 可编辑安装 / 依赖声明
-│   └── docs/trend_trading_discipline.md
+│   └── docs/
+│       ├── trend_trading_discipline.md
+│       └── workflow.md               # 流水线全景图 + 闸门关闭日时序 + 熔断表口径 + 改动检查清单
 ├── archive/legacy_akshare/           # 已停用的 v1 akshare 链路（见其 README）
 ├── config.ini.example                # 配置模板（复制为 config.ini）
 └── readme.MD
@@ -73,6 +75,14 @@ $PY -m qlib_project.select.build_base_pool --industry tech   # 再叠科技行�
 # 回测
 $PY -m qlib_project.backtest.backtest_trend
 
+# 回测 + 模型失效熔断（熔断表须先用 gen_breaker_map 按生产口径生成）
+$PY -m qlib_project.scripts.gen_breaker_map --start 2026-01-05 --end 2026-12-03
+$PY -m qlib_project.backtest.backtest_trend --start 2026-01-05 --end 2026-12-03 \
+    --model-breaker-map data/models/trend/breaker_maps/brk_map_2026-01-05_2026-12-03.json \
+    --out-prefix /tmp/bt_brk          # 旁路输出，不覆盖 logs/ 里的生产基线
+# 省略 --model-breaker-map = 不启用熔断（保持历史行为）
+# 口径与无前视处理见 docs/workflow.md 第 3 节
+
 # 判断某天是否 A 股交易日（周末/法定节假日 → 不跑流水线）
 $PY -m qlib_project.scripts.is_trading_day               # 今天
 $PY -m qlib_project.scripts.is_trading_day --date 2026-10-05
@@ -81,7 +91,7 @@ $PY -m qlib_project.scripts.is_trading_day --date 2026-10-05
 $PY -m qlib_project.scripts.gate_precheck
 # → 退出码 0=开闸 10=关闸 20=无法判定；stdout 末行 GATE_OPEN / GATE_CLOSED / GATE_UNKNOWN
 
-# 闸门优先的每日流水线（定时任务调这个）：闸门关就跳过 9 分钟的 bin 转换
+# 闸门优先的每日流水线（定时任务调这个）：闸门关也照跑，只在关闸期不出推荐
 bash src/qlib_project/scripts/run_gate_pipeline.sh           # 同一天只跑一次
 bash src/qlib_project/scripts/run_gate_pipeline.sh --force   # 强制重跑
 # 注意：这个脚本只认位置参数 --force，`FORCE=1 bash ...` 无效（脚本内部会把 FORCE 重置成 0），
@@ -414,11 +424,29 @@ $PY -m qlib_project.backtest.backtest_trend --start 2026-01-05 --end 2026-11-06 
   想真正改善，方向是放松/重设过滤门，而不是加更多"砍候选"的规则 —— 后者已两次证明
   在机械满仓框架下只会换来更差的票（见 cum5、bias_20d 两节）。
 
-### 配套改动
+### 配套改动：信号维护与买入决策解耦
 
 `predict_day` 每次训练后把当周信号**增量写入** `TREND_SIGNAL_FILE`（`append_signal_history`，
-原子写、`keep='last'` 去重）。熔断判定放在更新之后；即使处于 block 状态，信号仍持续
-更新，指标可随收益成熟而变化，并在条件满足时自动解除。
+原子写、`keep='last'` 去重）。**训练 → 写信号库 → 算熔断**这三步顺序不可调换，封装在
+`_cycle_and_signal_refresh()` 里。
+
+顺序错了会死锁：熔断只读信号库，若在写入前就因 block 提前返回，库停止增长，指标永远
+停在旧值，"指标恢复后自动解除"就永远不会发生。同理，**闸门关闭日也必须走这条路**——
+
+> 实测：2026-08-27 闸门关闭时指标是 **+1.59%**。若信号库冻结在关闸日，12-04 重开那天
+> 熔断拿不到完整窗口 —— 缺口短时会读到陈旧正值（+1.59%），缺口长到 3 个月则直接返回
+> `不足 20 个交易日` 即"无法判定"。**两条路都是 `triggered=False` → 放行**，而真实值是
+> **-3.18%**。陈旧/无法判定造成的都是"误放行"，比"误拦截"危险得多。
+
+因此闸门关闭日现在照样训练并追加信号（不出推荐、不写 csv），邮件里也会带上模型状态行。
+
+两条必须知道的边界：
+
+- **解除有固有滞后**：指标是 20 日滚动均值、收益还要 6 个交易日才成熟。从触发状态回到
+  正值，最短也要 **9~20 个新决策日**（约 **15~26 个交易日，三到五周**），不是指标一转正
+  就立刻放开。
+- **陈旧检测**：指标会输出 `gap_days` / `stale`。若信号库末端比应有位置落后 3 个交易日
+  以上，会显示 🟠 并标注"结论不可信"，避免把数月前的数值当成当前状态。
 
 ## 回测为什么能跑得动（特征面板预取）
 
@@ -434,16 +462,37 @@ $PY -m qlib_project.backtest.backtest_trend --start 2026-01-05 --end 2026-11-06 
 - 想核对两种取数是否一致：`--no-panel-cache`（退回逐日查库，慢很多）。
 - 面板按 `(股票集合, 起止日)` 记忆化，同进程内跑多组参数只付一次预取成本。
 
-## 闸门优先的每日流水线（省掉闸门关闭日的 9 分钟转换）
+## 闸门优先的每日流水线（先判闸门，但关闸也照跑）
 
 完整数据更新分两段：`dolt pull`（约 1 分钟）+ 转 qlib bin（约 9 分钟）。
-闸门关着的日子反正不买，第二段纯属浪费 —— 2026 年 10~11 月就连续关了一个多月。
+闸门优先的价值在于**早点知道今天能不能买**（预检只要 1 分钟），而不是省掉第二段。
 
-`run_gate_pipeline.sh` 把顺序改成"先判闸门、再决定拉不拉"：
+`run_gate_pipeline.sh` 的顺序：
 
 1. `is_trading_day` 不是交易日直接退出；
 2. `gate_precheck`：只 pull + 从 dolt 查沪深300 收盘，走同一套状态机判闸门（约 1 分钟）；
-3. 闸门关 → 记一行日志收工；闸门开（或判定失败时保守处理）→ 调 `run_daily_pipeline.sh` 跑全量。
+3. **无论闸门开关，都调 `run_daily_pipeline.sh` 跑全量**。开闸 → 正常出推荐；
+   关闸 → `predict_day` 内部走闸门分支：`_cycle_and_signal_refresh()` 照常训练+写信号库+
+   算熔断，然后 `build_daily_guidance(buy_paused=True)` 发状态邮件，**不出推荐、不写 csv**。
+
+> **⚠️ 坑：闸门关不能整周"什么都不做"**
+>
+> 2026-12-02 上线闸门优先后，`run_gate_pipeline.sh` 在关闸分支直接 `exit 0`，**根本没调 `run_daily_pipeline.sh`**。
+> 于是在 `predict_day` 里为"闸门关闭日也写信号库"写的修复永远执行不到 —— 死锁从 Python 层搬到了 shell 层。
+> 后果组合起来很致命：熔断与闸门重叠率 90.9%（熔断触发期正好是闸门关闭期），
+> 关闸 → 不训练 → 不写库 → 熔断指标冻在旧值 → **永远不解除**。
+>
+> 为什么一直没暴露：8~11 月 plist 指向的还是 `run_daily_pipeline.sh`（无闸门判断），
+> 信号库一直在长；直到 12-02 换 plist 才引入这条路径，而 12-04 之后闸门一直开着。`logs/` 里 8~11 月零 gate 日志就是证据。
+>
+> 现方案：**关闸期每天照跑全量**，只是不出推荐。代价是关闸期每天多约 9 分钟 bin 转换 ——
+> 12-02 之前本来就天天跑，耗时和磁盘都验证过。也曾考虑过"关闸期每周补跑一次"来省时间，
+> 但被否掉：关闸期那封状态邮件（持仓怎么处理 / 熔断到哪步 / 大盘位置）是唯一的信息出口，
+> 一周一封等于一周盲一半。
+>
+> **跨层教训**：这类约束往往跨两个入口。Python 层修好了 `predict_day`，但 shell 层
+> `exit 0` 一挡，修复就永远是死代码。改完后除了验 Python 分支，必须验证**定时任务的入口脚本**
+> 真的能走到那段代码。
 
 **判定口径**（`gate_precheck.py`）：历史状态用本地 qlib 数据回放（完整历史，状态最准），
 dolt 里比本地新的几天用同一状态机续算。MA20 一律用 dolt 自己的收盘算 —— qlib 的 `$close`
