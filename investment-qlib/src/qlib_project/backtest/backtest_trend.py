@@ -160,7 +160,7 @@ class TrendBacktestStrategy(BaseStrategy):
                  max_bias_20d=None, max_cum5=None,
                  market_exit=True, trend_exit_ma=10, trend_exit_buffer=0.01,
                  market_gate_buffer=0.0, market_gate_confirm=1,
-                 gate_slots=None,
+                 gate_slots=None, model_breaker_map=None,
                  cooldown_days=None, cooldown_all_exits=False, **kwargs):
         self.signal = signal
         self.topk = topk
@@ -188,6 +188,12 @@ class TrendBacktestStrategy(BaseStrategy):
         # 置 None = 保持原二元行为。
         self.gate_slots_spec = gate_slots or ""
         self.gate_slots = self._parse_gate_slots(self.gate_slots_spec)
+        # 模型失效熔断(可选): {date_str: triggered} 逐日查表, None=关闭。
+        # 表由独立脚本按生产 model_breaker 同口径预生成(滞后 lag、滚动 roll、连续 need 日),
+        # 回测里只查表不做二次计算 —— 避免回测与生产各算一套导致口径漂移。
+        # 语义与实盘一致: 触发日只停"新买入", 不强制清仓(与闸门关闭同处理)。
+        self.model_breaker_map = model_breaker_map or {}
+        self._breaker_days = 0       # 实际因熔断而放弃买入的交易日数(诊断用)
         # 冷却期: 默认只对"止损/趋势破坏"生效(止盈/到期属主动兑现)。
         # cooldown_all_exits=True 时所有卖出原因都冷却 —— 用于验证"卖出后立刻买回同票"的摩擦成本。
         self.stop_cooldown_days = int(cooldown_days or self.STOP_COOLDOWN_DAYS)
@@ -467,8 +473,19 @@ class TrendBacktestStrategy(BaseStrategy):
         # 4️⃣ 买入决策 (大盘<MA20 暂停买入, 不清仓 —— 清仓由"市场风控离场"负责)
         # 目标仓位数由闸门给出: 分层模式按"指数相对 MA20 的偏离度"取档, 未配置时退化为二元(满或零)。
         target_slots = self.max_positions if not self.use_market_filter else self._target_slots(asof_date)
-        if self.use_market_filter and target_slots <= 0:
-            print(f"[{trade_date_str}] ⚠️ 大盘在 MA20 下方，暂停买入")
+        # 模型失效熔断: 与闸门同语义(只停买入、不清仓), 但独立于 use_market_filter ——
+        # "关掉大盘风控"不该顺带把熔断也关掉, 否则两个开关互相污染, 对照实验就不干净了。
+        _brk = bool(self.model_breaker_map.get(asof_str))
+        _gate_open = target_slots > 0
+        # 只在"闸门本来开着、熔断把它关掉"时才计为熔断拦截 —— 否则闸门关着时也会
+        # 打上熔断标签, 日志会显得熔断天天在救场, 掩盖"熔断与闸门高度共线"这个事实。
+        if _brk and _gate_open:
+            self._breaker_days += 1
+            GATE_STATS["breaker_days"] = self._breaker_days
+            target_slots = 0
+        if target_slots <= 0:
+            _why = "模型失效熔断" if (_brk and _gate_open) else "大盘在 MA20 下方"
+            print(f"[{trade_date_str}] ⚠️ {_why}，暂停买入")
             return TradeDecisionWO(order_list, self)
         if self.gate_slots and target_slots < self.max_positions:
             dev = self._gate_dev_map.get(asof_str, float("nan"))
@@ -595,6 +612,12 @@ def main():
     parser.add_argument("--max-cum5", type=float, default=TREND_RULES.get("buy_max_cum5"),
                         help="买入端'近5日累计涨幅'上界(0.20=近5日涨超20%%不买); "
                              "传 -1 表示关闭。默认取 TREND_RULES.buy_max_cum5 (默认 None=关闭)")
+    parser.add_argument("--model-breaker-map", type=str, default=None,
+                        help="逐日熔断触发表(json, 由 scripts/gen_breaker_map.py 按生产口径生成); "
+                             "省略 = 不启用熔断(保持历史行为)")
+    parser.add_argument("--out-prefix", type=str, default=None,
+                        help="输出前缀; 省略时写 logs/trend_backtest_summary.json 与 equity.png(生产产物), "
+                             "指定后写 <prefix>_summary.json / <prefix>_equity.png, 用于对照实验不覆盖基线")
     parser.add_argument("--no-panel-cache", action="store_true",
                         help="关闭特征面板预取, 退回逐日查库(慢很多, 仅用于核对两种取数结果是否一致)")
     args = parser.parse_args()
@@ -656,6 +679,18 @@ def main():
               f"({_panel_start} ~ {backtest_end})")
     _install_feature_cache(_panel)
 
+    # 熔断触发表: 独立脚本按生产 model_breaker 同口径预生成, 回测只查表(零口径漂移)。
+    _breaker_map = {}
+    if args.model_breaker_map:
+        import json as _jb
+        with open(args.model_breaker_map, "r", encoding="utf-8") as _f:
+            _braw = _jb.load(_f)
+        _breaker_map = {r["date"]: bool(r["triggered"]) for r in _braw.get("days", [])}
+        _nt = sum(1 for v in _breaker_map.values() if v)
+        print(f"⛔ 熔断表已加载: {args.model_breaker_map} "
+              f"({len(_breaker_map)} 个交易日, 其中触发 {_nt} 天, "
+              f"滞后 {_braw.get('lag')} 日 / 滚动 {_braw.get('roll')} 日 / 连续 {_braw.get('need')} 日)")
+
     strategy_config = {
         "class": "TrendBacktestStrategy",
         "module_path": "__main__",
@@ -675,6 +710,7 @@ def main():
             "market_gate_buffer": args.gate_buffer,
             "market_gate_confirm": args.gate_confirm,
             "gate_slots": args.gate_slots,
+            "model_breaker_map": _breaker_map,
             "cooldown_days": args.cooldown_days,
             "cooldown_all_exits": bool(args.cooldown_all),
             "min_price": TREND_RULES["min_price"],
@@ -817,6 +853,8 @@ def main():
             "market_gate_buffer": args.gate_buffer,
             "market_gate_confirm": args.gate_confirm,
             "gate_slots": args.gate_slots,
+            "model_breaker": bool(_breaker_map),
+            "model_breaker_days": int(GATE_STATS.get("breaker_days", 0)),
             "max_bias_20d": args.max_bias_20d,
             "max_cum5": args.max_cum5,
         },
@@ -838,10 +876,19 @@ def main():
             for m, r in monthly.items()
         ],
     }
-    TREND_BACKTEST_SUMMARY.parent.mkdir(parents=True, exist_ok=True)
-    with open(str(TREND_BACKTEST_SUMMARY), 'w', encoding='utf-8') as f:
+    # 输出路径: 默认写生产产物; 指定 --out-prefix 时旁路写, 用于对照实验不覆盖基线
+    if args.out_prefix:
+        _out_base = Path(args.out_prefix)
+        _out_base.parent.mkdir(parents=True, exist_ok=True)
+        _out_json = Path(f"{_out_base}_summary.json")
+        _out_png = Path(f"{_out_base}_equity.png")
+    else:
+        _out_json = TREND_BACKTEST_SUMMARY
+        _out_png = TREND_BACKTEST_SUMMARY.parent / "trend_backtest_equity.png"
+    _out_json.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(_out_json), 'w', encoding='utf-8') as f:
         _json.dump(summary, f, ensure_ascii=False, indent=2)
-    print(f"\n💾 回测绩效摘要已保存: {TREND_BACKTEST_SUMMARY}")
+    print(f"\n💾 回测绩效摘要已保存: {_out_json}")
 
     # 画图
     fig, (ax, ax2) = plt.subplots(2, 1, figsize=(11, 6.5), sharex=True,
@@ -866,7 +913,7 @@ def main():
     ax2.set_ylim(dd.min() * 1.15, 2)
 
     # 曲线与摘要放同一目录 (logs/): 原先的 BASE_DIR 在去 sys.path hack 时已删除, 会 NameError
-    out_png = TREND_BACKTEST_SUMMARY.parent / "trend_backtest_equity.png"
+    out_png = _out_png
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
     fig.savefig(out_png, dpi=120)
