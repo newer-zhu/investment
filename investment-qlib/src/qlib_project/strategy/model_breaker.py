@@ -87,7 +87,8 @@ def compute_model_breaker(asof_date, lookback=None, lag=None, topk=None,
     sig_file = signal_file or TREND_SIGNAL_FILE
 
     out = {"metric": None, "n_neg": 0, "triggered": False,
-           "n_days": 0, "error": None, "asof": str(pd.Timestamp(asof_date).date())}
+           "n_days": 0, "error": None, "asof": str(pd.Timestamp(asof_date).date()),
+           "gap_days": None, "stale": False}
     try:
         _ensure_qlib_init(str(DATA_PATH))
         sig = pd.read_pickle(sig_file)
@@ -167,12 +168,20 @@ def compute_model_breaker(asof_date, lookback=None, lag=None, topk=None,
             else:
                 break
 
+        # 陈旧检测: 正常情况指标末端决策日 ≈ asof 往前 lag 个交易日(收益需 lag 日才成熟)。
+        # 若信号库停更(闸门长期关闭、流水线没跑、pkl 被回滚), 末端会明显落后。
+        # 必须显式暴露: 否则会把数月前的指标当成当前状态 —— 实测 2026-08-27 关闸时
+        # 指标 +1.59%, 而 12-04 真实值 -3.18%, 陈旧正值会直接"误放行"。
+        gap_days = int(np.sum(cal > roll.index[-1]))
+
         out.update({
             "metric": metric,
             "n_neg": n_neg,
             "triggered": bool(metric < thr and n_neg >= need_days),
             "n_days": len(ser),
             "last_date": str(roll.index[-1].date()),
+            "gap_days": gap_days,
+            "stale": bool(gap_days > lag + 3),
         })
         return out
     except Exception as e:  # 熔断是辅助判断, 绝不能因为它挂掉整条流水线
@@ -194,5 +203,10 @@ def format_breaker_line(res):
         tail = f"已连续 {n} 个交易日在亏损区 → 达到熔断条件"
     else:
         tail = f"处于亏损区 {n}/{need} 日(未达熔断)"
+    # 数据陈旧时必须显式警告: 陈旧正值会被误当成"模型已恢复/仍健康"
+    if res.get("stale"):
+        head = "🟠"
+        tail += (f" ⚠️ 但信号库只到 {res.get('last_date')}"
+                 f"(滞后 {res.get('gap_days')} 个交易日), 结论不可信")
     return (f"{head} 模型状态: 近 {TREND_RULES.get('model_breaker_roll', 20)} 日"
             f"按策略买入的平均 6 日收益 {m * 100:+.2f}%  | {tail}")

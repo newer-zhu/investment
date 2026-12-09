@@ -629,6 +629,47 @@ def append_signal_history(pred, signal_file=None):
     return added
 
 
+def _cycle_and_signal_refresh(base_pool, asof_date, hold_days, topk, cal):
+    """训练本周模型 → 增量写入信号库 → 评估熔断。三步顺序不可调换。
+
+    定位"权威信号"所在周 (与 roll 一致): roll 的周测试段为 [周一, 下周一],
+    周一那天的信号由"上一周模型"产出(dedup keep='first'), 其余日期由"本周模型"产出。
+    这里复现同样的周归属, 保证 predict 与 roll 信号同源。
+
+    为什么顺序固定: 熔断只读信号库。若在写入信号库之前就因 block 提前返回, 信号库
+    停止增长, 指标永远停在旧值 —— "指标恢复后自动解除"就永远不可能发生(死锁)。
+    闸门关闭日也必须走到这里: 否则信号库冻结在关闸日, 重开那天的熔断读到的是陈旧值
+    (缺口短时为正的 +1.59%)或直接"无法判定"(缺口长时) —— 两条路都是 triggered=False,
+    等于**误放行**, 而 12-04 的真实值是 -3.18%。误放行比误拦截危险得多。
+
+    返回 (cycle, breaker_note, brk); cycle=None 表示当周无有效训练窗口。
+    """
+    monday_of = asof_date - pd.Timedelta(days=asof_date.weekday())
+    anchor = monday_of - pd.Timedelta(days=7) if asof_date == monday_of else monday_of
+    next_monday = anchor + pd.Timedelta(days=7)
+
+    cycle = _run_week_cycle(
+        base_pool, anchor, next_monday - pd.Timedelta(days=1),
+        test_end=next_monday, hold_days=hold_days, cal=cal,
+    )
+    if cycle is None:
+        return None, None, None
+
+    # 增量补信号库: 熔断与 IC 研究都依赖它, 不能只在手动 roll_train 时才长
+    append_signal_history(cycle["pred"])
+
+    bmode = str(TREND_RULES.get("model_breaker_mode", "warn")).lower()
+    if bmode == "off":
+        return cycle, "模型状态监控已关闭 (model_breaker_mode=off)", None
+
+    from qlib_project.strategy.model_breaker import (
+        compute_model_breaker, format_breaker_line)
+    brk = compute_model_breaker(asof_date, topk=topk)
+    note = format_breaker_line(brk)
+    print("\n" + note)
+    return cycle, note, brk
+
+
 def predict_day(date_str, stock_pool_path, data_path, hold_days=None, topk=None,
                 use_market_filter=None, min_price=None, vol_ratio_max=None):
     """实盘单日推荐: 与 roll 回测同一逻辑 (当周重训 + 每周重筛池 + 回测同款过滤)。
@@ -696,9 +737,16 @@ def predict_day(date_str, stock_pool_path, data_path, hold_days=None, topk=None,
     pick_date = pd.Timestamp(asof_date).strftime('%Y-%m-%d')
 
     # ⛔ 大盘风控闸门: 与回测 backtest_trend 完全一致 —— 大盘<MA20 暂停买入(不清仓)。
-    # 闸门关闭时不再训练/预测(省时), 只发操作指导邮件, 且不写 trend_picks csv
-    # (csv 是"推荐记录", 暂停日不应留下可执行的买入信号)。
+    # 闸门关闭时不出推荐、不写 trend_picks csv (csv 是"推荐记录", 暂停日不该留可执行信号),
+    # 但**仍然训练并把当周信号增量写入信号库** —— 信号维护与买入决策必须解耦。
+    # 否则闸门连关数月 → 信号库冻结在关闸日 → 重开那天的熔断读到陈旧指标而误放行。
     if use_market_filter and not market_ok:
+        breaker_note = None
+        try:
+            _cyc, breaker_note, _ = _cycle_and_signal_refresh(
+                base_pool, asof_date, hold_days, topk, cal)
+        except Exception as _e:   # 信号维护失败不得影响"暂停买入"这条主结论
+            print(f"⚠️ 闸门关闭日信号维护失败(不影响暂停买入): {type(_e).__name__}: {_e}")
         guidance = build_daily_guidance(
             asof_date=asof_date, market_ok=False, buy_result=None, buy_paused=True)
         _pos = ("在 MA20 下方" if (hs_close is not None and hs_ma20 is not None
@@ -708,46 +756,21 @@ def predict_day(date_str, stock_pool_path, data_path, hold_days=None, topk=None,
                 if hs_close is not None and hs_ma20 is not None else "")
         print(f"\n⛔ 大盘{_pos} ({pick_date}{_num}) → 暂停买入 "
               f"(与回测风控口径一致, 今日不出推荐)")
-        _send_trend_report_email(pick_date, None, 0, guidance)
+        _send_trend_report_email(pick_date, None, 0, guidance,
+                                 breaker_note=breaker_note)
         return None
 
     guidance = build_daily_guidance(asof_date=asof_date, market_ok=market_ok,
                                     buy_result=None, buy_paused=False)
 
-    # 定位"权威信号"所在周 (与 roll 一致):
-    # roll 的周测试段为 [周一, 下周一], 周一那天的信号由"上一周模型"产出(dedup keep='first'),
-    # 其余日期由"本周模型"产出。这里复现同样的周归属, 保证 predict 与 roll 信号同源。
-    monday_of = asof_date - pd.Timedelta(days=asof_date.weekday())
-    if asof_date == monday_of:
-        anchor = monday_of - pd.Timedelta(days=7)   # 周一 → 上一周模型
-    else:
-        anchor = monday_of                          # 非周一 → 本周模型
-    next_monday = anchor + pd.Timedelta(days=7)
-
-    cycle = _run_week_cycle(
-        base_pool, anchor, next_monday - pd.Timedelta(days=1),
-        test_end=next_monday, hold_days=hold_days, cal=cal,
-    )
+    # 训练本周模型 → 增量写信号库 → 评估熔断 (顺序固定, 见函数 docstring)
+    cycle, breaker_note, _brk = _cycle_and_signal_refresh(
+        base_pool, asof_date, hold_days, topk, cal)
     if cycle is None:
         print("❌ 当周无有效训练/预测窗口 (数据不足)")
         return None
     pred = cycle["pred"]
-    # 增量补信号库: 熔断与 IC 研究都依赖它, 不能只在手动 roll_train 时才长
-    append_signal_history(pred)
-
-    # 必须在更新信号库后再评估: block 期间仍需滚动生成/追加信号,
-    # 否则历史指标无法随新收益成熟而更新, 自动解除条件也永远不会到来。
     _bmode = str(TREND_RULES.get("model_breaker_mode", "warn")).lower()
-    breaker_note = None
-    _brk = None
-    if _bmode != "off":
-        from qlib_project.strategy.model_breaker import (
-            compute_model_breaker, format_breaker_line)
-        _brk = compute_model_breaker(asof_date, topk=topk)
-        breaker_note = format_breaker_line(_brk)
-        print("\n" + breaker_note)
-    else:
-        breaker_note = "模型状态监控已关闭 (model_breaker_mode=off)"
 
     if _bmode == "block" and _brk and _brk.get("triggered"):
         guidance = build_daily_guidance(asof_date=asof_date, market_ok=market_ok,
