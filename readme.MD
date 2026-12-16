@@ -100,12 +100,46 @@ bash src/qlib_project/scripts/run_gate_pipeline.sh --force   # 强制重跑
 # 持仓与操作指导
 $PY -m qlib_project.strategy.position_manager --mode=status
 $PY -m qlib_project.strategy.position_manager --mode=buy --code SZ002156 --shares 500 --price 12.34
+
+# 净值账本: 从成交流水反推每日现金/市值/净值 → data/positions/nav.csv
+$PY -m qlib_project.scripts.update_nav              # 全量重建 + 合并写回(幂等)
+$PY -m qlib_project.scripts.update_nav --dry-run    # 只看不写
+$PY -m qlib_project.scripts.update_nav --capital 40000
+
+# 健康自检: 数据推没推进 / 闸门跑没跑 / 账本跟没跟上 (不依赖 qlib, 秒级)
+$PY -m qlib_project.scripts.health_check            # 人类可读, 退出码 0/1/2
+$PY -m qlib_project.scripts.health_check --json     # 单行 JSON
+$PY -m qlib_project.scripts.health_check --email    # 非 ok 时发邮件
 ```
 
 每日流水线由定时任务在每天 **22:00** 触发（WorkBuddy 定时任务 / launchd 两者都指向同一个入口）：
 `run_gate_pipeline.sh` → 非交易日短路 → 闸门预检 → 闸门开才做数据更新 → [周一刷新基础池] → 预测，
 日志在 `investment-qlib/logs/`。需要跳过闸门判断直接补数据/补预测，用
 `FORCE=1 /bin/zsh src/qlib_project/scripts/run_daily_pipeline.sh`（这是不带闸门的底层脚本）。
+
+## 净值账本（`data/positions/nav.csv`）
+
+`trend_positions.json` 只记成交价与股数，**没有现金余额**，所以实盘收益率一直算不出来。
+`strategy/nav_ledger.py` 用成交流水反推：
+
+```
+买入: cash -= shares × price × (1 + open_cost)      # open_cost = 0.05%
+卖出: cash += shares × price × (1 - close_cost)     # close_cost = 0.10%
+净值 = cash + Σ(持仓股数 × 当日真实收盘价)
+```
+
+费率与回测 `backtest_trend` 的 `exchange_kwargs` 同源；价格用 `$close / $factor`
+（真实价，与 `entry_price` 同为真实现金口径），停牌日按前值计市值。
+
+初始本金**不写死在代码里**，按 `--capital` > `config.ini [strategy] nav_initial_capital`
+> `[strategy] max_funds` 的顺序取。改本金只改配置。
+
+自洽校验：任意一天 `nav - 前一日 nav` 应等于「持仓浮动盈亏变化 − 当日手续费」。
+2026-12-14 实测 40097.94 = 40000 − 147（已实现）+ 292（浮盈）− 47（双边费用），对得上。
+
+**已知边界**：`position_manager.sell_holding` 只保留最近 300 条平仓记录，超过后最早的
+买入事件会从账本消失，净值无法再从本金全量重算。`update_nav` 在 ≥290 条时会告警，
+届时先把 `nav.csv` 归档再继续。
 
 ## 策略规则（回测与实盘同源）
 
@@ -416,6 +450,10 @@ $PY -m qlib_project.backtest.backtest_trend --start 2026-01-05 --end 2026-11-06 
 `block`，触发时暂停新买入、继续管理已有持仓。该决定依据当前指标状态；历史样本仍无法
 证明它能提高收益。
 
+**2026-12-16 更新**：买入门已重设（六道 → 涨停 + bias20，见「过滤门重设」一节）。按新门重算：
+2026-12-15 的 `metric = +1.21%`、连续亏损 0 日 → **不再触发**；熔断表已按新口径重生成
+（2026-01-05~12-03 触发天数 39 → 0）。
+
 ### 口径局限（必须知道）
 
 - 它是**滞后确认**，不是预测：告诉你"过去 20 天按策略买在亏"，不保证明天不亏。
@@ -447,6 +485,54 @@ $PY -m qlib_project.backtest.backtest_trend --start 2026-01-05 --end 2026-11-06 
   就立刻放开。
 - **陈旧检测**：指标会输出 `gap_days` / `stale`。若信号库末端比应有位置落后 3 个交易日
   以上，会显示 🟠 并标注"结论不可信"，避免把数月前的数值当成当前状态。
+
+## 过滤门重设（2026-12-16：六道 → 只留 涨停 + bias20）
+
+**背景**：2026-12-15 熔断触发（-0.84%、连亏 21 日）时，模型原始 Top3 与过门后的 Top3 完全对不上。
+单点研究（2024-12-30 ~ 2026-12-15，469 个有完整 6 日前瞻的决策日；2026 子集 230 天结论同向）：
+
+- **过滤门没有破坏排序的区分度**——过门后候选池内 RankIC 仍有 +15.5%（全池 +14.3%），
+  分层单调（池内 top3 +4.28% → 4-10 +0.87% → 11-30 -0.50% → 31+ -1.02% → 底部3 -2.14%）。
+- **它截掉的是模型最有区分度的头部**：原始 top1 只有 13.1% 的天数能留在过门候选里，
+  top3 名额保留率 14.9%，63.2% 的日子原始 top3 一只不剩（99.2% 的日子至少换一只）；
+  过门 top3 平均原始排名 28.7，最高分比原始 top1 低 0.667（中位）。
+- 换票元凶：**5 日乖离分位门占被踢原因 47.2%**（价格<1元 19.1%、量比≥1.5 15.2%、
+  涨停 10.1%、未收涨 5.0%、bias20 3.5%）。它要求"近 5 日涨得最猛"，与模型学到的形态冲突。
+- 代价（逐日 6 日前瞻，同熔断口径）：原始 top3 **+9.40%**（胜率 81.2%）vs 过门 top3 **+4.36%**（68.2%）；
+  2026 子集 +5.26% vs +2.01%。20 日滚动末值：原始 top3 +0.43% vs 过门 **-0.84%**。
+- 12-15 是极端切片：原始 top4（0.53/0.52/0.48/0.47）被 bias20>0.3 ×3 + 量比 1.79 ×1 全部踢掉，
+  剩下最高档 0.3648 恰好 10 只并列 → 看起来"Top3 毫无区分度"；全年过门 top3 全同分仅 0.6% 的天数。
+
+**逐日 6 日前瞻不能直接当投产依据**——组合回测（同一信号库，无熔断，topk=3 / max_positions=3 /
+hold_days=5 / 闸门 / 止损止盈同生产）给出不同的图景，必须看组合口径：
+
+| 方案（门配置） | 2025 全年 | 2026 全年 | 2026-06~12 |
+|---|---|---|---|
+| base（六道全开，旧默认） | +234.05% / 6.18 / -5.79% / 120笔 | +54.75% / 2.45 / -17.89% / 67笔 | -6.93% / -0.75 / -16.25% / 25笔 |
+| 去 bias_5d 分位门 | +438.68% / 7.41 / -3.65% | +73.73% / 3.27 / -18.28% | -10.79% / -1.25 |
+| 去量比门 | +361.45% / 7.01 / -4.97% | +58.67% / 2.38 / -25.80% | -16.48% / -2.06 |
+| 去收涨门 | +352.29% / 6.83 / -5.05% | +66.41% / 2.86 / -15.88% | -14.09% / -1.39 |
+| 去价格<1元门 | +206.18% / 5.27 / -7.08% | +54.58% / 2.39 / -18.00% | -6.93% / -0.75 |
+| 去 bias20 上界 | +280.89% / 6.43 / -5.79% | +41.52% / 1.93 / -23.90% | -19.87% / -2.25 |
+| **只留涨停 + bias20（已采用）** | **+745.18% / 8.52 / -4.91% / 134笔** | **+115.12% / 3.58 / -8.39% / 70笔** | **+1.19% / 0.21 / -9.33% / 28笔** |
+| 只留涨停（price/bias20 也去） | +700.21% / 8.39 / -4.91% | +89.55% / 3.08 / -11.12% | -10.25% / -0.87 |
+
+每格 = 累计收益 / 夏普 / 最大回撤（部分列带笔数）；`--out-prefix` 旁路输出。三个窗口"只留涨停 + bias20"
+都是最优；月度看新门胜出 2025 11/12、2026 7/8、2026H2 3/4 个有交易月。
+
+**改动**：
+- `constants.TREND_RULES["buy_gates"]` 新增六道门开关；默认 `price=False, vol_ratio=False,
+  limit_up=True, bias_20d=True, bias_5d=False, ret_up=False` → 只保留"买得进"（涨停门，执行必需）
+  与"不追最贵"（bias20 上界，0.30）。保留 bias20 是因为单独去掉它在 2026 全年（+41.5%）
+  与 2026H2（-19.9%）都明显变差。
+- `_apply_filter_rules` 新增 `gates` 参数（默认读 `TREND_RULES["buy_gates"]`）；
+  实盘 `predict_day`、回测、`model_breaker`、`gen_breaker_map` 仍共用同一套门，无口径分叉。
+- 去掉的门及原因：bias_5d 分位门 + 收涨门（短期强势要求与模型形态冲突）、
+  vol_ratio 上界（组合口径无益）、price 门（**拿复权价和 1 元比**，误杀除权后复权价<1 的高价股，
+  并非真实价格门槛）。
+- 新口径验证：2026-12-15 熔断指标 **+1.21%**（连续亏损 0 日 → 解除）；熔断表按新口径重生成
+  （2025 触发 0 天；2026-01-05~12-03 触发 39 天 → **0 天**）；新默认回测与变体 `limit_bias20` 三窗口逐位一致。
+- 新门 2026-12-15 推荐 Top3：SH603811、SH600690、SZ002322（三者同为 0.3648 并列档，Top3 之间无模型区分度）。
 
 ## 回测为什么能跑得动（特征面板预取）
 
@@ -550,6 +636,11 @@ launchd 与 WorkBuddy 定时任务同时触发也不会重复拉数据 / 重复�
   4. `dolt sql-server &` 后面固定 `sleep 5s` 不够：pull 出新提交后 server 冷启动更久，
      前 1 分钟内查询全返回 `table not found`，早期若干只票会漏写。补丁改成主动探活（最多等 2 分钟，
      备份 `.bak3`）。
+  5. 2026-12-15 删除容器脚本末尾整段 ST 名单更新块（原走第三方代理 `tuaremax.top` 且写死旧 token）
+     和 `dolt table rm ts_st_info` 一行 —— ST 改由宿主机 `update_st_calendar`（官方 namechange）维护，
+     容器不再碰 ST；同时删除了容器里 `/investment_data/tushare/dump_st_info.py` 与 `tushare/st_info/`
+     （数据已合并进 `data/source/st_info/st_daily_snapshots.parquet`）。备份在
+     `Quant/tmp/container_bak_20261215/`。容器重建会恢复上游原版脚本（含旧代理 ST 块），重建后需重做本条。
 
   补丁的可用性判断：跑完看 `calendars/day.txt` 末行是否推进到最新交易日，以及是否生成了新的
   `trend_picks_*.csv`。
@@ -557,16 +648,27 @@ launchd 与 WorkBuddy 定时任务同时触发也不会重复拉数据 / 重复�
   dump 脚本给 VWAP 字段按 symbol 查表，表里查不到该 symbol 就打一条，一次更新能刷出上万条
   （2026-12-02 那次 12,361 条）。不影响 bin 产出、predict 与选股结果，**看到不用管**；
   判断成败只看日历末行是否推进 + 是否出了推荐 csv，别拿这类告警当失败信号。
-- ST 名单：**已停止更新，但不是"完全不参与"**——这点容易误读，说清楚它的实际作用范围。
-  - **唯一影响面是"基础池构建"**。`build_base_pool` 剔除 ST 靠两处判据：名称含 `ST` / `退`
-    （读 `data/cache/stock_basic.csv`，快照停在 **2026-08-13**），以及 `load_st_codes()`
-    读 `data/source/st_info/` 的冻结名单（快照停在 **2026-08-26**）。两份都是静态快照，
-    所以**此后新被 ST 的票不会被剔除**，仍会进基础池、参与训练与选股。
-  - **预测、闸门判定、下单过滤都不读 ST 名单**；`is_st` 字段在代码里没有任何下游消费者。
-  - 所以数据更新日志末尾的 `[WARN] TUSHARE env not set, skip ST info fetch (is_st)` 是
-    **预期行为**，不是故障，不用处理。
-  - 想恢复动态剔除：要么把 `stock_basic.csv` 和 `st_info/*.csv` 刷新到最新，要么在
-    `build()` 里跳过 `load_st_codes`（承认这层过滤已名存实亡）。
+- ST 名单（2026-12-15 起改为**点阵日历**，不再用冻结快照，也不进 dolt）：
+  - 数据都在 `data/source/st_info/`（`data/` 已 gitignore，不进版本库）：
+    - `st_daily_snapshots.parquet`：历史逐日快照（2016-08-09 ~ 2026-08-26，2415 个交易日，337,277 行）。
+      原分散在 dolt 本地分支 `feature/is_st` 的 `ts_st_info`（337,072 行）与容器
+      `/investment_data/tushare/st_info/*.csv`（2414 个文件），两者逐行一致，2026-12-15 合并为本文件，
+      随后 **dolt 分支已删除、容器目录与旧 `dump_st_info.py` 已清理**。
+    - `st_namechange.parquet`：tushare `namechange` 曾用名事件（增量，tushare 官方 `namechange` 接口）。
+      按**生效日 `start_date`** 判定（不能用公告日 `ann_date`，会提前知道戴帽造成前视），
+      用来接续 2026-08-26 之后的风险区间。
+    - `st_calendar.parquet`：查询用区间表（`ts_code, symbol, name, start_date, end_date, source`），
+      `date` 为空 = 至今有效；`select/st_calendar.py::st_codes_on(as_of)` 按 `as_of` 取当日 ST/退市整理名单。
+  - 更新：`python -m qlib_project.scripts.update_st_calendar`（**直连官方 api.tushare.pro**，
+    凭据走环境变量 / `.env` / `config.ini [secrets] TUSHARE_TOKEN`；容器里原有的第三方代理
+    `tuaremax.top` 已删除，仅保留备份在 Quant/tmp/container_bak_20261215/）。
+    周一流水线会在 `build_base_pool` 之前自动跑一次；失败只告警、沿用旧日历，不阻断 predict。
+  - 注意：当前 token 仅 120 积分，`namechange` 限速约 **1 次/小时**（`stock_st` / `bak_basic` 无权限），
+    所以增量更新一次只发一个请求；要全量回填需 `--full` 分年拉、耗时较长。
+  - `build_base_pool` 现在只按 `st_codes_on(as_of)`（点阵日历）剔除 ST/退市整理，不再读
+    `data/source/st_info/*.csv` 冻结快照，也不再读 `stock_basic.csv` 的名称做 ST 判断
+    （`stock_basic.csv` 快照停在 2026-08-13，名称本身也是过期的，继续用会引入新的时间错位）。
+  - 预测、闸门判定、下单过滤仍都不读 ST 名单；影响的唯一环节仍是基础池构建。
 - 价格口径：回测全程用复权价 `$close`（qlib 账户即复权口径，内部自洽）；实盘持仓指导用真实价
   `$close/$factor`（因为你的成本价是真实现金价）。两者只在持有期内恰好除权时才有差异，
   最多影响一次止损/止盈触发时点，长期可忽略。
