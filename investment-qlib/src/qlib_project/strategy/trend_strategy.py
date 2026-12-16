@@ -69,6 +69,7 @@ def apply_trend_buy_filter(scores, asof_date, topk=2, min_price=1.0, vol_ratio_m
                            max_bias_20d=None, max_cum5=None):
     """回测/实盘共用的趋势买入过滤 (单一事实来源, 与 backtest_trend 的买入门完全一致)。
 
+    各道门的启停由 TREND_RULES["buy_gates"] 控制 (2026-12-16 起只留涨停门 + bias_20d 上界)。
     scores: 当日信号 (Series 或含 'score' 列的 DataFrame), index 为 instrument。
     asof_date: 决策基准日 (用该日收盘价做过滤, 无前视)。
     max_bias_20d: 买入端 bias_20d 上界, 超过则剔除(None = 不限)。用于砍掉"涨太多才追"的票。
@@ -109,30 +110,46 @@ def apply_trend_buy_filter(scores, asof_date, topk=2, min_price=1.0, vol_ratio_m
                                max_bias_20d=max_bias_20d, max_cum5=max_cum5)
 
 
+def _get_buy_gates(gates=None):
+    """买入门开关: 默认取 TREND_RULES["buy_gates"], 传 gates 可覆盖 (实验用)。"""
+    g = {k: True for k in ("price", "vol_ratio", "limit_up", "bias_20d", "bias_5d", "ret_up")}
+    g.update(TREND_RULES.get("buy_gates") or {})
+    if gates:
+        g.update(gates)
+    return g
+
+
 def _apply_filter_rules(combined, topk=2, min_price=1.0, vol_ratio_max=1.5,
-                        max_bias_20d=None, max_cum5=None):
-    """六道买入门的纯函数实现（已 join 好score与特征），供实盘过滤与熔断共用。
+                        max_bias_20d=None, max_cum5=None, gates=None):
+    """买入门纯函数（已 join 好score与特征），实盘过滤 / 回测 / 熔断共用。
 
     抽出来的原因是 model_breaker 需要复用同一套门来复现"实际会买什么票"，
     若各写一份必然会漂移 —— 熔断测的就不是生产逻辑了。
     combined 必须含列: score/bias_5d/bias_20d/close_price/vol_ratio/ret_real
     (max_cum5 开启时还需 cum5)。
+    gates: 各道门的开关, 默认 TREND_RULES["buy_gates"]。2026-12-16 起默认只留
+           limit_up + bias_20d 两道 (依据见 constants 注释与 readme "过滤门重设")。
     返回: (safe_topk, n_candidates)
     """
-    # --- 质量门: 价格下限 / 量比 / 剔除当日涨停(买不进) ---
-    lim = combined.index.map(_limit_up_threshold)
-    lim = pd.Series(lim.values, index=combined.index)
-    candidates = combined[
-        (combined["close_price"] > min_price) &
-        (combined["vol_ratio"] < vol_ratio_max) &
-        (combined["ret_real"] < (lim - 0.002))
-    ].copy()
+    gates = _get_buy_gates(gates)
+
+    # --- 质量门: 价格下限 / 量比 / 剔除当日涨停(买不进), 均受 buy_gates 开关控制 ---
+    keep = pd.Series(True, index=combined.index)
+    if gates["price"]:
+        keep &= combined["close_price"] > min_price
+    if gates["vol_ratio"]:
+        keep &= combined["vol_ratio"] < vol_ratio_max
+    if gates["limit_up"]:
+        lim = combined.index.map(_limit_up_threshold)
+        lim = pd.Series(lim.values, index=combined.index)
+        keep &= combined["ret_real"] < (lim - 0.002)
+    candidates = combined[keep].copy()
     if candidates.empty:
         return candidates, 0
 
     # --- 偏离度上界: bias_20d 过高 = 已涨过头才追, 直接剔除(不参与后续排序) ---
     # 注意放在 n_candidates 统计之后: 候选数仍反映"质量门通过数", 便于观察上界吃掉多少票。
-    if max_bias_20d is not None:
+    if gates["bias_20d"] and max_bias_20d is not None:
         candidates = candidates[candidates["bias_20d"] <= max_bias_20d].copy()
 
     # --- 近5日累计涨幅上界 (实验开关, 默认关闭): 拦"急涨后接力"的票 ---
@@ -143,13 +160,16 @@ def _apply_filter_rules(combined, topk=2, min_price=1.0, vol_ratio_max=1.5,
             return candidates, 0
 
     # --- 趋势门: 5日乖离顶部分位 + 决策日仍收涨(动量未断) ---
-    top_q = candidates["bias_5d"].quantile(0.70)
-    safe = candidates[
-        (candidates["bias_5d"] > max(top_q, 0.02)) &
-        (candidates["ret_real"] > 0)
-    ]
+    n_candidates = len(candidates)   # 口径同旧版: 趋势门之前的候选数
+    if gates["bias_5d"]:
+        top_q = candidates["bias_5d"].quantile(0.70)
+        candidates = candidates[candidates["bias_5d"] > max(top_q, 0.02)]
+    if gates["ret_up"]:
+        candidates = candidates[candidates["ret_real"] > 0]
+
+    safe = candidates
     ranked = safe["score"].dropna().sort_values(ascending=False)
-    return safe.loc[ranked.head(topk).index], len(candidates)
+    return safe.loc[ranked.head(topk).index], n_candidates
 
 
 # ================== 纯动量 Feature Handler ==================

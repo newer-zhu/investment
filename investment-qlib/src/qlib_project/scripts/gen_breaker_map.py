@@ -13,7 +13,7 @@
 
 ## 口径 (与 compute_model_breaker 严格一致)
 
-- 选票: `_apply_filter_rules` (六道门: 价格/量比/涨停/bias_20d/cum5/趋势)
+- 选票: `_apply_filter_rules` (买入门由 TREND_RULES["buy_gates"] 控制; 2026-12-16 起为 涨停 + bias_20d)
 - 收益: `close[t+lag] / close[t+1] - 1`, lag=model_breaker_lag (默认 6)
 - 指标: 最近 roll=model_breaker_roll (默认 20) 个**决策日**的均值
 - 触发: metric < threshold (默认 0) 且 连续为负决策日数 >= model_breaker_days (默认 5)
