@@ -35,6 +35,9 @@ if /usr/bin/caffeinate -i -s /bin/zsh "$SCRIPTS/run_daily_data_update.sh"; then
   echo "[$(date '+%F %T')] 数据更新成功, 开始 predict" >> "$LOG"
   # 周一刷新基础池 (主板∩非ST∩未失效), 失败只告警不阻断, predict 会沿用旧文件
   if [ "$(date +%u)" = "1" ]; then
+    echo "[$(date '+%F %T')] 周一: 更新 ST 日历 (新浪当日快照 + 重建)" >> "$LOG"
+    "$PYTHON" -m qlib_project.scripts.update_st_calendar >> "$LOG" 2>&1 \
+      || echo "[$(date '+%F %T')] ⚠️ ST 日历更新失败, 沿用旧日历" >> "$LOG"
     echo "[$(date '+%F %T')] 周一: 刷新基础池 my_base_pool.txt" >> "$LOG"
     "$PYTHON" -m qlib_project.select.build_base_pool >> "$LOG" 2>&1 \
       || echo "[$(date '+%F %T')] ⚠️ 基础池刷新失败, 沿用旧文件" >> "$LOG"

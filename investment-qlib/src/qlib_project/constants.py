@@ -15,6 +15,16 @@ DATA_PATH = PROJECT_ROOT / "data" / "source" / "qlib_bin"
 BASE_POOL = DATA_PATH / "instruments" / "my_base_pool.txt"
 TREND_POOL = DATA_PATH / "instruments" / "my_trend_pool.txt"
 
+# ================== ST 日历（点阵风险警示名单，不进 dolt） ==================
+# 历史逐日快照（2016-08-09 起，原 dolt feature/is_st 分支 + 容器 st_info 合并）
+ST_DATA_DIR = PROJECT_ROOT / "data" / "source" / "st_info"
+ST_SNAPSHOT_RAW = ST_DATA_DIR / "st_daily_snapshots.parquet"
+# tushare namechange 原始事件表（增量）
+ST_NAMECHANGE_RAW = ST_DATA_DIR / "st_namechange.parquet"
+# 区间表：ts_code, symbol, name, start_date, end_date, source（build_base_pool 查它）
+ST_CALENDAR = ST_DATA_DIR / "st_calendar.parquet"
+ST_UPDATE_STATE = ST_DATA_DIR / "update_state.json"
+
 # ================== 模型存储 ==================
 MODELS_DIR = PROJECT_ROOT / "data" / "models"
 TREND_MODEL_DIR = MODELS_DIR / "trend"
@@ -80,6 +90,25 @@ TREND_RULES = {
     # 与 buy_max_bias_20d 的历史实验同结论(收紧尾部护栏 → 组合回测反而变差)。
     # 故默认关闭, 仅保留为可复现的实验开关(CLI --max-cum5)。完整数据见 readme 同名章节。
     "buy_max_cum5": None,
+    # --- 买入门开关 (2026-12-16 重设: 六道门实证消融后只留两道) ---
+    # 六道门 = price(close_price>min_price) / vol_ratio(vol_ratio<vol_ratio_max) /
+    #   limit_up(剔除当日涨停) / bias_20d(bias_20d<=buy_max_bias_20d) /
+    #   bias_5d(bias_5d>候选70分位且>0.02) / ret_up(决策日收涨)。
+    # 三个窗口的组合回测(同一信号库, 详见 readme "过滤门重设 (2026-12-16)"):
+    #   六道全开(旧默认)     2025 +234% / 2026 +55% / 2026H2 -6.9%
+    #   只留涨停+bias20(当前) 2025 +745% / 2026 +115% / 2026H2 +1.2%  (三窗口均最优)
+    # 保留: limit_up 是执行必需(当日涨停买不进); bias_20d 是尾部护栏(单独去掉 2026H2 大幅变差)。
+    # 关掉: bias_5d 分位门要求"近5日涨得最猛", 与模型学到的形态冲突(全样本 47.2% 的原始 top3
+    #   被它踢掉, 是换票第一杀手; 原始 top1 只有 13% 能存活过门); ret_up 同属短期强势要求;
+    #   vol_ratio 上界在组合回测无益; price 门拿**复权价**与 1 元比(误杀除权股), 并非真实价格门槛。
+    "buy_gates": {
+        "price": False,
+        "vol_ratio": False,
+        "limit_up": True,
+        "bias_20d": True,
+        "bias_5d": False,
+        "ret_up": False,
+    },
     # --- 模型失效熔断 (model_breaker) ---
     # 指标: "过门后实际会买的 top-k 股票"的 6 日前瞻收益, 滚动 20 个交易日的均值。
     #   < 0 表示"最近 20 天按策略买是亏的", 连续 model_breaker_days 天为负则触发。
@@ -110,13 +139,15 @@ TREND_RULES = {
 
 # ================== 持仓状态 (position_manager 记录实盘持仓) ==================
 TREND_POSITIONS_FILE = PROJECT_ROOT / "data" / "positions" / "trend_positions.json"
+# 实盘净值账本: 每日一行 (现金 + 持仓市值), 由成交流水反推, 见 strategy/nav_ledger.py
+TREND_NAV_FILE = PROJECT_ROOT / "data" / "positions" / "nav.csv"
 
 # ================== 行情数据新鲜度探测 ==================
 # 用几只高流动性标的判断"某交易日行情是否已入库"; 实盘预测与流水线共用同一组, 避免两边判断不一致。
 PROBE_CODES = ["SH600000", "SZ000001", "SH601318", "SZ000858", "SH600036"]
 
-# 注: 原 TUSHARE_TOKEN 常量已移除 —— ST 名单不再拉取更新(冻结在 2026-08-26 快照),
-# 项目内已无调用方。若将来恢复 tushare 相关脚本, 用 utils.secrets.get_secret("TUSHARE_TOKEN")。
+# 注: 原 TUSHARE_TOKEN 常量已移除 —— 需要时用 utils.secrets.get_secret("TUSHARE_TOKEN")。
+# ST 日历的增量更新(scripts/update_st_calendar.py) 走 tushare namechange 官方接口, 直连 api.tushare.pro。
 
 TECH_KEYWORDS = [
     # 1. 硬科技（半导体、先进制造与材料）

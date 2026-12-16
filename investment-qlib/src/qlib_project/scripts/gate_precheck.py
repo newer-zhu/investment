@@ -51,7 +51,6 @@ def dolt_pull(timeout: int = 900) -> tuple[bool, str]:
     script = (
         f"cd {DOLT_DIR} && "
         "dolt checkout master 2>/dev/null || true; "
-        "dolt table rm ts_st_info 2>/dev/null || true; "
         "timeout 600 dolt fetch origin master || exit 91; "
         "dolt reset origin/master >/dev/null 2>&1 || true; "
         "dolt checkout . >/dev/null 2>&1 || true; "

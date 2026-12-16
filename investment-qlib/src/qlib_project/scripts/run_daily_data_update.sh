@@ -37,8 +37,9 @@ fi
 # 根因在容器脚本结尾: 生成 tarball 的 `tar -czvf` 已被注释, 却仍留着 `ls -lh ./qlib_bin.tar.gz`,
 # 文件不存在 → 该行返回非0 → 整个 dump_qlib_bin.sh 退出码非0, pipeline 每晚白白跳过 predict。
 # (容器内那行已修, 但容器重建会丢, 所以这里再加一道基于结果的判定。)
-# 判定依据: dump 顺序中 calendars/day_future.txt 是最后一个数据写入项, 其后只剩 ST 名单
-# 与 qlib_index catalog 拷贝 → "日历推进到今天" 等价于 "全量数据已落盘"。
+# 判定依据: dump 顺序中 calendars/day_future.txt 是最后一个数据写入项,
+# 其后只剩 qlib_index catalog 拷贝 → "日历推进到今天" 等价于 "全量数据已落盘"。
+# (原 dump 脚本结尾的 ST 名单块已于 2026-12-15 移除，ST 改由宿主机 namechange 日历维护。)
 CAL="/Users/zhuhongduo/Code/investment/investment-qlib/data/source/qlib_bin/calendars/day.txt"
 LAST_CAL=$(tail -1 "$CAL" 2>/dev/null | tr -d '[:space:]')
 TODAY=$(date +%Y-%m-%d)
