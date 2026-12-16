@@ -113,6 +113,10 @@ esac
 log "调用完整流水线"
 FORCE=1 /bin/zsh "$SCRIPT_DIR/run_daily_pipeline.sh"
 
+# ---- 3.5) 净值账本 (只用持仓 + 收盘价, 不依赖 predict 的成败; 失败不阻断主流程) ----
+"$PYTHON" -m qlib_project.scripts.update_nav >> "$LOG" 2>&1 \
+  || log "⚠️ 净值账本更新失败 (不影响主流程); 手动补: python -m qlib_project.scripts.update_nav"
+
 # ---- 4) 校验数据是否真的推进到当天, 没推进就不打 done 标记(留给稍后的重试) ----
 cal_last="$(tail -1 "$PROJECT_ROOT/data/source/qlib_bin/calendars/day.txt" 2>/dev/null)"
 if [ "$cal_last" != "$TODAY" ]; then
@@ -123,4 +127,8 @@ fi
 
 echo "$TODAY" > "$DONE_FLAG"
 log "完成"
+
+# ---- 5) 健康自检: 只写日志, 非 ok 才额外发一封邮件(不改变本脚本退出码) ----
+"$PYTHON" -m qlib_project.scripts.health_check --email >> "$LOG" 2>&1 || true
+
 print_summary
