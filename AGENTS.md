@@ -1,92 +1,84 @@
 # AGENTS.md — 给所有 agent 的项目共享上下文
 
-本文件是「开工前必读」的最小上下文，供 WorkBuddy / CodeBuddy / Claude Code / Codex / Cursor / Copilot
-等所有在此目录工作的 agent 共用。**细节点到为止，权威内容看 `readme.MD` 与
-`investment-qlib/docs/trend_trading_discipline.md`，不要在本文件里复述规则表。**
-**改流水线（`run_gate_pipeline.sh` / `predict_day` / 信号库写入顺序）之前先看
-`investment-qlib/docs/workflow.md`** —— 那里有全景图、闸门关闭日时序、熔断表口径与检查清单。
+本仓库正在从旧趋势策略切换到新策略 **RART-ML**。**开工前先读 `rart-ml/README.md`、`rart-ml/ORCHESTRATION.md`、`rart-ml/CONTRACTS.md`，再读你的任务卡 `rart-ml/tasks/T0X_*.md`。**
 
-## 1. 运行环境（实测，2026-11-30）
+## 1. 当前状态
+
+- 分支：`feat/rart-ml`（基于 `qlib` 的 `d6d0f4a`）。
+- 旧趋势策略（纯动量 LightGBM 周滚动 + Top3 + 二元闸门 + 滞后熔断）的代码、脚本、旧文档已清理；旧策略失败复盘见 `rart-ml/docs/failure_postmortem.md`（必读）。
+- 新策略代码统一放在 `rart-ml/src/rart_ml/`；多 agent 共享工作区是 `rart-ml/`。
+- 本 session 是 **orchestra session**：负责拆任务、定契约、验收、集成；具体功能由不同 agent 实现。
+
+## 2. 运行环境（实测，2026-11-30 / 2026-12-17 复核）
 
 | 项 | 值 |
 |---|---|
 | 机器 | MacBook Air M2（Mac14,2），macOS 15.7.3 |
-| CPU | **8 核（4 性能 + 4 能效）**，不是 10 核 |
-| 内存 | 16 GB 统一内存（与 GPU 共享） |
-| 磁盘 | 标称 256 GB，可用 **约 6~7 GB**（`df -h /` 已到 74%） |
+| CPU | **8 核（4 性能 + 4 能效）** |
+| 内存 | **16 GB 统一内存**（与 GPU 共享） |
+| 磁盘 | 标称 256 GB；`AGENTS.md` 记录可用曾只剩 **6~7 GB**（当前 `df` 约 30GB，按最坏情况预算） |
 | Python | `/Users/zhuhongduo/miniconda3/envs/qlib_env/bin/python` |
 
-**工程改动必须按这台机器的实际配置来设计**，具体含义：
+**工程改动必须按这台机器设计**：
 
-- **磁盘是当前最紧的约束。** 只有个位数 GB 余量：不要生成大体积中间文件（全市场特征面板落盘、
-  parquet 快照、模型 checkpoint 堆积都不行），中间产物优先放内存或在用完后清理；
-  `mlruns/`、`logs/`、`data/models/` 会持续增长，跑全量前先看 `df -h /`。
-- **内存 16 GB 且与 GPU 共享。** 全市场面板 + LightGBM 训练不要开多进程/多并发；
-  qlib 一律 `kernels=1`，不要靠 `n_jobs=-1` 提速，OOM 会直接拖死整台机器。
-- **8 核 / 被动散热。** 长任务（全量重训、全年回测）优先走增量（`--append`）、子集抽样、
-  或复用缓存面板；能 1 分钟跑完的验证就不要跑 1 小时的全量。
-- 需要长时间高负载时，先告警再执行，不要静默占满 CPU。
+- 磁盘是最紧约束：不要生成全市场宽特征面板、parquet 快照、checkpoint 堆积；中间产物优先内存/分块，用完清理；日志轮转。
+- 16GB 内存：qlib 一律 `kernels=1`、`joblib_backend="threading"`；LightGBM `n_jobs=1`；禁止多进程/多并发。
+- 8 核被动散热：长任务优先分块/抽样/增量；能 1 分钟验证就不要跑 1 小时全量；长任务先告知。
+- 新产物只写 `rart-ml/artifacts/<area>/`；单文件尽量 <100MB。
 
-## 2. 踩过的坑（改代码前必看）
+## 3. 市场数据（只读，保留在原路径）
 
-- **🚨 前视泄漏事故 & 模型重做起点（2026-12-17）：必读 `investment-qlib/docs/model_leak_postmortem.md`。**
-  两个动量加速度因子曾用 `Ref($close, -5/-10/-20)`（qlib 负偏移=未来价），占模型 gain 80%+ 且预测日 100% NaN；
-  修复后原策略无 alpha（2025 +9.4% / 2026 −0.5%），旧回测/IC/门实验结论全部作废，信号库已按干净口径重建。
-  **任何新因子表达式禁止负向 `Ref`，改完必须做"最后一日非 NaN + train/serve 一致 + valid RMSE 明显优于 1.0"三项检查。**
+| 数据 | 路径 | 说明 |
+|---|---|---|
+| qlib bin 日频 | `investment-qlib/data/source/qlib_bin/` | 6182 只、6532 天（2000-01-04~2026-12-16）；10 字段：open/high/low/close/volume/amount/factor/vwap/adjclose/change |
+| 指数 | 同上 `features/sh000300` 等 | HS300/中证500/1000/800、SZ399300 自 2005-01-04；`SH000985` 到 2026-07-06 |
+| ST 点阵日历 | `investment-qlib/data/source/st_info/` | 2016-08-09 起；`st_calendar.parquet` + `st_daily_snapshots.parquet` |
+| 行业/上市 | `investment-qlib/data/cache/stock_basic.csv` | 静态快照（2026-08），110 行业；非 PIT；无 `delist_date` |
 
-- **qlib 多进程 spawn**：初始化必须 `kernels=1`；任何脚本/临时片段都要有
-  `if __name__ == "__main__":` 保护，不能用 `python - <<PY`（会 `<stdin>` FileNotFoundError）。
-- **回测必须用面板预取**（`_build_feature_panel`），逐日 `D.features` 会让全年回测从分钟级变小时级。
-- **`roll_train` 是整文件覆盖**：补信号只能用 `--mode roll --append`，直接重跑会冲掉历史 pkl。
-- **信号库现在有两个写入者**：`roll_train`（覆盖/`--append`）与 `predict_day`
-  （每次训练后 `append_signal_history` 增量 merge，原子写）。熔断 `model_breaker` 与 IC
-  研究都读这个 pkl。手动改它之前先确认没有 predict 在跑。
-- **`predict_day` 的三步顺序是硬约束**：训练 → `append_signal_history` → 算熔断，统一封在
-  `_cycle_and_signal_refresh()`。**任何"提前 return"都不能插在写入之前**：熔断只读信号库，
-  一旦停在写入前，库停止增长、指标永远冻结，"恢复后自动解除"就不可能发生（死锁）。
-  同理**闸门关闭日也必须走这条路**（不出推荐但照样写信号）——否则库冻结在关闸日，
-  重开那天熔断读到陈旧指标会误放行。实测 08-27 关闸时 +1.59%，而 12-04 真实 -3.18%。
-  **注意这条约束跨两层**：Python 层改了还不够，`run_gate_pipeline.sh` 的关闸分支**不能直接
-  `exit 0`**（那会连 `run_daily_pipeline.sh` 都不调，Python 里的修复永远执行不到）。现方案：
-  关闸期**每天照跑全量**，靠 `predict_day` 内部闸门分支做到"不出推荐，但训练+写库+发状态邮件"。
-- **熔断"无法判定"等价于放行**：`compute_model_breaker` 返回 `error` 或 `stale` 时
-  `triggered=False`，block 模式不会拦单。看到 🟠/⚪ 就要人工判断，别当成"模型健康"。
-- **冒烟测试会真发邮件**：`ts.send_email` 打桩无效（邮件模块内部直接引用），测试前换收件人或停用。
-- **规则单一事实源**：全部参数在 `src/qlib_project/constants.py::TREND_RULES`，回测 / 实盘 /
-  持仓三处共用，**禁止各处分叉**。
-- **数据链路在容器里**：`quirky_joliot:/investment_data/dump_qlib_bin.sh` → `data/source/qlib_bin/`；
-  容器内的补丁在重建后会丢，恢复命令见 `readme.MD`。
-- **launchd 只能用户自己重载**：agent 无法 `bootstrap`（返回 `5: Input/output error`），改 plist 后
-  需提示用户在终端执行 `launchctl bootstrap gui/501 ...`。
+- 正式样本：`2016-08-09 ~ 2026-12-16`；2000–2016 仅预热/sanity（无 PIT ST）。
+- 旧 `my_base_pool.txt` / `my_trend_pool.txt` 已删除；**禁止使用旧静态池、旧信号库、旧模型、旧熔断表、旧预测**。
+- 旧 `investment-qlib/data/models/trend/*`、`data/trend_predictions/*` 仅历史遗留；新代码不得读取；`data/positions/*` 是实盘记录，不要动。
+- 数据运维脚本保留在 `investment-qlib/src/qlib_project/`（仅数据更新/ST 日历/交易日/凭据）；旧 launchd 任务若仍指向已删除脚本会失败，需用户自行停用/改指向。
 
-## 3. 常用入口
+## 4. 硬规则（防重蹈覆辙）
+
+- **禁止前视**：特征表达式禁止负向 `Ref`（标签除外）；特征只用 `<= T`；最后一日（2026-12-16）特征必须非 NaN；train/serve 信息集一致；IC/R² 量级 sanity（短周期 RankIC 稳定 >0.15 视为泄漏警报）。
+- **holdout 锁**：`2025-01-01 ~ 2026-12-16` 只有 T08 在代码冻结 + 预注册后解锁；T02–T07 不得读取 holdout 标签/收益/回测结果。
+- **口径**：收益用复权价；真实价 = `close/factor` 判涨跌停/整手/价格门槛；指数用 `adjclose` 或 `close/factor`，不要直接用 `$close`；`amount/volume` 单位先核对（不是元/股）。
+- **先单因子，再模型**：没有单因子 OOS IC 证据不训练模型；模型只做元标签二次确认；不用过滤门/熔断救没有 alpha 的模型。
+- **契约**：跨模块字段/路径以 `rart-ml/CONTRACTS.md` 为准；改契约先写 `PROPOSAL:` 给 orchestra，不要直接改。
+- **文件所有权**：agent 只改自己负责的模块目录 + `handoffs/T0X.md` + `STATUS.md` 对应行；`docs/`、`CONTRACTS.md`、其他模块、市场数据只读。
+- **状态**：`STATUS.md` 是唯一状态源；完成后写 `handoffs/T0X.md`，状态改 `review`；只有 orchestra 改 `done`。
+- **🚫 禁止擅自 commit / push**（硬约束，2026-12-09 用户明确要求）：除非用户或 orchestra 在当前对话里明确要求，否则所有改动停在工作区，只汇报“改了什么、为什么”。允许只读 git 命令（status/diff/log）和写工作区文件。
+- 提交信息（当被授权时）用中文，`type(scope): 摘要`，正文写清根因与验证数据。
+- 测试不得联网、不得真发邮件、不得写市场数据。
+
+## 5. 常用入口
 
 ```bash
 PY=/Users/zhuhongduo/miniconda3/envs/qlib_env/bin/python
-cd investment-qlib
+cd /Users/zhuhongduo/Code/investment
+export PYTHONPATH=rart-ml/src
 
-$PY -m qlib_project.scripts.run_daily_predict --dry-run   # 当日预测（有推荐则跳过）
-$PY -m qlib_project.backtest.backtest_trend               # 回测
-$PY -m qlib_project.scripts.is_trading_day                # 交易日判断
-FORCE=1 /bin/zsh src/qlib_project/scripts/run_daily_pipeline.sh   # 强制跑完整流水线
+# 数据运维（旧包，保留）
+$PY -m qlib_project.scripts.is_trading_day
+$PY -m qlib_project.scripts.update_st_calendar --build-only
+/bin/zsh investment-qlib/src/qlib_project/scripts/run_daily_data_update.sh
+
+# 新系统测试（待各 agent 建立）
+$PY -m pytest rart-ml/tests -q
 ```
 
-- 日志：`investment-qlib/logs/`（`daily_pipeline_*.log` / `daily_predict_*.log` / `daily_data_update_*.log`）
-- 预测去重状态：`investment-qlib/logs/.daily_predict_last.txt`
-- 每日流水线：launchd 每天 22:00 → 非交易日短路 → 数据更新 →（周一刷基础池）→ 预测
+## 6. 关键路径
 
-## 4. 协作约定
-
-- **🚫 禁止擅自 commit / push（硬约束，2026-12-09 用户明确要求）**
-  除非满足以下任一条件，否则**所有改动一律停在工作区**，改完只汇报"改了什么、为什么"，由用户自己提交：
-  1. 用户在当前对话里**明确要求** commit 或 push；
-  2. 用户**明确指定**当前 session 扮演 code review agent（此时允许在审查通过后提交）。
-
-  两条都不满足时，即使改动看起来完全正确、测试全绿、用户口头说过"你看着办"，也**不许**执行
-  `git commit` / `git push` / `git add -A && git commit` 之类任何写历史或推远端的操作。
-  允许的只有只读命令（`git status` / `diff` / `log`）和写工作区文件。
-  这条对所有 agent（WorkBuddy / CodeBuddy / Claude Code / Codex / Cursor / Copilot）生效，
-  不因"任务已完成""顺手"而例外 —— 未经授权的提交会打乱用户自己的提交节奏与 review 边界。
-- 提交信息用中文，`type(scope): 摘要`，正文写清根因与验证数据。
-- 改策略参数必须同时给出回测对比（收益 / 夏普 / 回撤 / 笔数），只跑单点不下结论。
-- 实验结论（包括"否掉的假设"）写进 `readme.MD` 或 `.workbuddy/memory/` 的当日记录，避免重复试错。
+| 东西 | 路径 |
+|---|---|
+| 多 agent 共享工作区 | `rart-ml/` |
+| 协作协议/看板/契约 | `rart-ml/ORCHESTRATION.md`、`STATUS.md`、`CONTRACTS.md` |
+| 策略设计/数据审计/验收 | `rart-ml/docs/strategy_design.md`、`data_audit.md`、`acceptance.md` |
+| 旧策略失败复盘 | `rart-ml/docs/failure_postmortem.md` |
+| 任务卡 | `rart-ml/tasks/T01_*.md` … `T08_*.md` |
+| 新代码包 | `rart-ml/src/rart_ml/` |
+| 产物 | `rart-ml/artifacts/` |
+| 市场数据 | `investment-qlib/data/source/qlib_bin/`、`st_info/`、`data/cache/stock_basic.csv` |
+| 数据运维脚本 | `investment-qlib/src/qlib_project/` |

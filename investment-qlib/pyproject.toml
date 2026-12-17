@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "qlib-project"
 version = "0.1.0"
-description = "A 股趋势跟踪策略 (Qlib + LightGBM)"
+description = "A 股数据运维工具 (qlib bin / ST 日历；新策略见 rart-ml/)"
 requires-python = ">=3.9"
 dependencies = [
     "qlib>=0.9.7",

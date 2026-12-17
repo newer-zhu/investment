@@ -32,3 +32,9 @@ mlruns/
 Users/
 mnt/
 *.png
+
+# ===== RART-ML 派生数据/产物（README 保留） =====
+rart-ml/artifacts/*
+!rart-ml/artifacts/README.md
+rart-ml/.pytest_cache/
+rart-ml/**/__pycache__/
