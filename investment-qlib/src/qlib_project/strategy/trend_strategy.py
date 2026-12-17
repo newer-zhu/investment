@@ -227,8 +227,14 @@ _TREND_MOMENTUM_FIELDS = [
     "$close / Max($high, 20) - 1",
     "$close / Max($high, 60) - 1",
     # --- 9. 动量加速度 ---
-    "(Ref($close, -5) - Ref($close, -10)) / Ref($close, -10)",
-    "(Ref($close, -10) - Ref($close, -20)) / Ref($close, -20)",
+    # ⚠ 2026-12-17 修正前视泄漏: 原式是 "(Ref($close,-5)-Ref($close,-10))/Ref($close,-10)"
+    #   与 "-10/-20" 版 —— qlib 的 Ref 负偏移 = 未来价, 这两列实际是"未来 5→10 / 10→20
+    #   日收益"(直接泄露标签窗口之后的价格), 且预测日(特征最后一天)对全体股票 100% NaN。
+    #   它俩常年占模型 gain 的 80%+ (Column_30/31), 是 2025-2026H1 "高 IC" 的唯一来源;
+    #   去掉后模型在 2025/2026 各锚点的 valid R² 都≈0 (详见 readme "前视泄漏")。
+    #   改为只用历史数据的真加速度: 近 5 日涨幅 − 前 5 日涨幅(ROC5_t − ROC5_{t-5})。
+    "($close / Ref($close, 5) - 1) - (Ref($close, 5) / Ref($close, 10) - 1)",
+    "($close / Ref($close, 10) - 1) - (Ref($close, 10) / Ref($close, 20) - 1)",
     # --- 10. 上影线 & 实体比例 (趋势质量) ---
     "($high - $close) / $close",
     "($close - $open) / ($high - $low + 1e-12)",

@@ -29,6 +29,11 @@
 
 ## 2. 踩过的坑（改代码前必看）
 
+- **🚨 前视泄漏事故 & 模型重做起点（2026-12-17）：必读 `investment-qlib/docs/model_leak_postmortem.md`。**
+  两个动量加速度因子曾用 `Ref($close, -5/-10/-20)`（qlib 负偏移=未来价），占模型 gain 80%+ 且预测日 100% NaN；
+  修复后原策略无 alpha（2025 +9.4% / 2026 −0.5%），旧回测/IC/门实验结论全部作废，信号库已按干净口径重建。
+  **任何新因子表达式禁止负向 `Ref`，改完必须做"最后一日非 NaN + train/serve 一致 + valid RMSE 明显优于 1.0"三项检查。**
+
 - **qlib 多进程 spawn**：初始化必须 `kernels=1`；任何脚本/临时片段都要有
   `if __name__ == "__main__":` 保护，不能用 `python - <<PY`（会 `<stdin>` FileNotFoundError）。
 - **回测必须用面板预取**（`_build_feature_panel`），逐日 `D.features` 会让全年回测从分钟级变小时级。
