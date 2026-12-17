@@ -5,7 +5,7 @@
 
 | 任务 | 名称 | 负责目录 | 依赖 | Owner | 状态 | 开始 | 更新 | 交接 |
 |---|---|---|---|---|---|---|---|---|
-| T01 | 数据与 PIT | `src/rart_ml/data/`, `common/`（数据/日历） | — | unassigned | todo | — | 2026-12-17 | — |
+| T01 | 数据与 PIT | `src/rart_ml/data/`, `common/`（数据/日历） | — | workbuddy | review | 2026-12-17 | 2026-12-17 | `handoffs/T01.md` |
 | T02 | 特征与标签 | `src/rart_ml/features/`, `labels/` | T01 | unassigned | todo | — | 2026-12-17 | — |
 | T03 | 市场状态 + 趋势候选 | `src/rart_ml/regime/`, `candidates/` | T02 | unassigned | todo | — | 2026-12-17 | — |
 | T04 | 元标签模型 | `src/rart_ml/model/` | T02, T03 | unassigned | todo | — | 2026-12-17 | — |
